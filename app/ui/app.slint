@@ -880,9 +880,9 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Clean centered mode badge
+                    // Clean centered mode badge (bottom of stage so top toast never overlaps it!)
                     if root.has-preview: Rectangle {
-                        x: (parent.width - self.width) / 2; y: 8px; height: 24px;
+                        x: (parent.width - self.width) / 2; y: parent.height - self.height - 8px; height: 24px;
                         border-radius: 12px; background: #000000.with-alpha(0.62);
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 10px;
@@ -897,18 +897,33 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Compact Subfolder Drawer (strictly vertical-stretch: 0!)
-                Rectangle {
+                // Compact Subfolder Drawer (EXPLICIT animated height + visible: so EVERY submenu always opens!)
+                drawer := Rectangle {
                     vertical-stretch: 0;
+                    height: root.editor-tab == 0 ? 112px :
+                            root.editor-tab == 1 ? 58px :
+                            root.editor-tab == 2 ? 190px :
+                            root.editor-tab == 3 ? 108px :
+                            204px;
                     background: Theme.card;
+                    clip: true;
+
+                    animate height {
+                        duration: 340ms;
+                        easing: cubic-bezier(0.32, 1.85, 0.52, 1.0);
+                    }
+
                     Rectangle {
                         y: 0px; height: 1px; width: 100%;
                         background: Theme.outline.with-alpha(0.3);
                     }
 
                     // 0: CROP & PERSPECTIVE
-                    if root.editor-tab == 0: VerticalLayout {
+                    VerticalLayout {
+                        visible: root.editor-tab == 0;
+                        x: 0px; y: 0px; width: 100%; height: 100%;
                         padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px; spacing: 8px;
+                        alignment: center;
                         HorizontalLayout {
                             spacing: 6px;
                             M3OutlinedButton { text: "Auto"; icon: "auto"; horizontal-stretch: 1; clicked => { root.auto-detect-crop-clicked(); } }
@@ -926,8 +941,11 @@ export component MainWindow inherits Window {
                     }
 
                     // 1: FILTERS
-                    if root.editor-tab == 1: VerticalLayout {
+                    VerticalLayout {
+                        visible: root.editor-tab == 1;
+                        x: 0px; y: 0px; width: 100%; height: 100%;
                         padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px;
+                        alignment: center;
                         HorizontalLayout {
                             spacing: 6px;
                             M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-filter == 0; clicked => { root.select-filter(0); } }
@@ -939,8 +957,11 @@ export component MainWindow inherits Window {
                     }
 
                     // 2: MANUAL ADJUSTMENTS
-                    if root.editor-tab == 2: VerticalLayout {
+                    VerticalLayout {
+                        visible: root.editor-tab == 2;
+                        x: 0px; y: 0px; width: 100%; height: 100%;
                         padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 0px;
+                        alignment: center;
                         M3Slider {
                             label: "Bright"; minimum: -1.0; maximum: 1.0; value <=> root.brightness;
                             value-text: round(root.brightness * 100) + "%";
@@ -971,8 +992,11 @@ export component MainWindow inherits Window {
                     }
 
                     // 3: ROTATE & STRAIGHTEN
-                    if root.editor-tab == 3: VerticalLayout {
+                    VerticalLayout {
+                        visible: root.editor-tab == 3;
+                        x: 0px; y: 0px; width: 100%; height: 100%;
                         padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px; spacing: 8px;
+                        alignment: center;
                         HorizontalLayout {
                             spacing: 6px;
                             M3OutlinedButton { text: "90°"; icon: "rotate"; horizontal-stretch: 1; clicked => { root.rotate-90-clicked(); } }
@@ -994,8 +1018,11 @@ export component MainWindow inherits Window {
                     }
 
                     // 4: PAPER, ORIENTATION, SCALING & PICTURE RESOLUTION
-                    if root.editor-tab == 4: VerticalLayout {
+                    VerticalLayout {
+                        visible: root.editor-tab == 4;
+                        x: 0px; y: 0px; width: 100%; height: 100%;
                         padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 6px;
+                        alignment: center;
                         HorizontalLayout {
                             spacing: 4px;
                             M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-paper == 0; clicked => { root.select-paper(0); } }
@@ -1384,7 +1411,7 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 16px; spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.5 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.6 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }
@@ -1438,23 +1465,27 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Sleek floating bouncy toast pill
+            // Sleek floating bouncy toast pill at the TOP of the app (auto-dismissed!)
             Rectangle {
                 x: (parent.width - self.width) / 2;
-                y: root.toast-visible ? parent.height - self.height - 14px : parent.height + 16px;
+                y: root.toast-visible ? 12px : -56px;
                 opacity: root.toast-visible ? 1.0 : 0.0;
-                height: 34px; border-radius: 17px;
-                background: #0F172A.with-alpha(0.94);
-                border-width: 1px; border-color: Theme.primary.with-alpha(0.55);
+                height: 36px; border-radius: 18px;
+                background: #0F172A.with-alpha(0.95);
+                border-width: 1px; border-color: Theme.primary.with-alpha(0.65);
 
                 animate y {
-                    duration: 360ms;
+                    duration: 380ms;
                     easing: cubic-bezier(0.30, 2.05, 0.50, 1.0);
                 }
                 animate opacity { duration: 220ms; easing: ease-out; }
 
                 HorizontalLayout {
-                    padding-left: 16px; padding-right: 16px; alignment: center;
+                    padding-left: 16px; padding-right: 16px; spacing: 6px; alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        M3Icon { name: "check"; size: 15px; active: root.toast-visible; tint: #60A5FA; }
+                    }
                     Text {
                         text: root.status-message; color: #FFFFFF;
                         font-size: 12px; font-weight: 600;

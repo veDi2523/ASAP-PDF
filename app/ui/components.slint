@@ -680,6 +680,7 @@ export component M3DockSlot inherits Rectangle {
     background: transparent;
 
     touch := TouchArea {
+        width: 100%; height: 100%;
         clicked => { root.clicked(); }
     }
 
@@ -717,6 +718,7 @@ export component M3ToolSlot inherits Rectangle {
     background: transparent;
 
     touch := TouchArea {
+        width: 100%; height: 100%;
         clicked => { root.clicked(); }
     }
 

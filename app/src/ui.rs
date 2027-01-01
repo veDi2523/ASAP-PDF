@@ -568,6 +568,8 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Rotated 90°");
             }
         });
     }
@@ -604,6 +606,8 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Rotation reset");
             }
         });
     }
@@ -717,6 +721,8 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Adjustments updated");
             }
         });
     }
@@ -782,6 +788,7 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
             }
         });
     }
