@@ -1,7 +1,7 @@
 //! Binds the Slint Material You UI to `asap-core` state and background workers.
 
 use crate::camera::CameraController;
-use crate::{AccentPresetItem, MainWindow, PageSummary, SavedPdfSummary, Theme};
+use crate::{AccentPresetItem, MainWindow, PageRow, PageSummary, SavedPdfSummary, Theme};
 use asap_core::crop::{CropHistory, CropQuad, Point2D};
 use asap_core::document_detection::detect_document;
 use asap_core::filters::{FilterAdjustments, FilterKind};
@@ -16,8 +16,31 @@ use asap_core::worker::BackgroundWorker;
 use asap_core::process_page_image;
 use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+thread_local! {
+    static TOAST_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Shows a sleek floating toast pill that auto-dismisses after 2.2s.
+pub fn show_toast(ui: &MainWindow, message: impl Into<String>) {
+    ui.set_status_message(message.into().into());
+    ui.set_toast_visible(true);
+    let weak = ui.as_weak();
+    TOAST_TIMER.with(|timer| {
+        timer.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_millis(2200),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_toast_visible(false);
+                }
+            },
+        );
+    });
+}
 
 /// Central application state held on the UI thread.
 pub struct AppController {
@@ -29,6 +52,7 @@ pub struct AppController {
     pub camera: CameraController,
     pub system_is_dark: bool,
     pub worker: BackgroundWorker,
+    pub thumbnails: HashMap<String, Image>,
 }
 
 impl AppController {
@@ -44,6 +68,7 @@ impl AppController {
             camera: CameraController::new(),
             system_is_dark,
             worker: BackgroundWorker::new(),
+            thumbnails: HashMap::new(),
         }
     }
 
@@ -77,10 +102,10 @@ impl AppController {
                 self.crop_history = Some(CropHistory::new(crop_quad));
                 self.refresh_preview(ui);
                 self.refresh_page_list(ui);
-                ui.set_status_message("Page added".into());
+                show_toast(ui, "Page added");
             }
             Err(err) => {
-                ui.set_status_message(format!("Import failed: {err}").into());
+                show_toast(ui, format!("Import failed: {err}"));
             }
         }
     }
@@ -96,13 +121,13 @@ impl AppController {
         ui.set_crop_bl_y(quad.bottom_left.y);
     }
 
-    pub fn refresh_preview(&self, ui: &MainWindow) {
+    pub fn refresh_preview(&mut self, ui: &MainWindow) {
         let Some(idx) = self.active_page_idx else {
             ui.set_has_preview(false);
             ui.set_has_editor_original(false);
             return;
         };
-        let Some(page) = self.document.pages.get(idx) else {
+        let Some(page) = self.document.pages.get(idx).cloned() else {
             ui.set_has_preview(false);
             ui.set_has_editor_original(false);
             return;
@@ -129,6 +154,32 @@ impl AppController {
             buffer.make_mut_bytes().copy_from_slice(rgba.as_raw());
             ui.set_preview_image(Image::from_rgba8(buffer));
             ui.set_has_preview(true);
+
+            // Cache compact thumbnail for the 2-column Pages preview grid.
+            let thumb = downscale_if_needed(&processed, 320).to_rgba8();
+            let mut thumb_buf =
+                SharedPixelBuffer::<Rgba8Pixel>::new(thumb.width(), thumb.height());
+            thumb_buf.make_mut_bytes().copy_from_slice(thumb.as_raw());
+            self.thumbnails
+                .insert(page.id.clone(), Image::from_rgba8(thumb_buf));
+
+            // Update live paper-size & orientation sheet preview frame!
+            let has_frame = !matches!(page.config.paper_size, PaperSize::Original);
+            ui.set_editor_has_paper_frame(has_frame);
+            if let Ok(layout) = page.config.resolve_layout(processed.width(), processed.height()) {
+                let aspect = (layout.page_width_pt / layout.page_height_pt.max(1.0)).clamp(0.25, 4.0);
+                ui.set_editor_paper_aspect(aspect);
+            }
+            ui.set_editor_layout_label(
+                format!(
+                    "{} • {} • {}",
+                    page.config.paper_size.label(),
+                    orientation_label(page.config.orientation),
+                    quality_label(page.config.quality)
+                )
+                .into(),
+            );
+
             ui.set_current_page_label(format!("Page {}", idx + 1).into());
             ui.set_selected_filter(filter_to_index(page.config.filter));
             ui.set_selected_quality(quality_to_index(page.config.quality));
@@ -153,21 +204,38 @@ impl AppController {
             .pages
             .iter()
             .enumerate()
-            .map(|(i, p)| PageSummary {
-                id: p.id.clone().into(),
-                index: i as i32,
-                label: p
-                    .original_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("scan_{i}.jpg"))
-                    .into(),
-                filter: p.config.filter.label().into(),
-                paper: p.config.paper_size.label().into(),
-                selected: self.document.selected_ids().contains(&p.id),
+            .map(|(i, p)| {
+                let thumb = self.thumbnails.get(&p.id).cloned();
+                let has_thumbnail = thumb.is_some();
+                PageSummary {
+                    id: p.id.clone().into(),
+                    index: i as i32,
+                    has_thumbnail,
+                    thumbnail: thumb.unwrap_or_default(),
+                    selected: self.active_page_idx == Some(i),
+                }
             })
             .collect();
-        ui.set_pages(ModelRc::new(VecModel::from(items)));
+
+        // Pack into 2-column rows for a balanced grid view.
+        let mut rows: Vec<PageRow> = Vec::with_capacity((items.len() + 1) / 2);
+        let mut iter = items.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                rows.push(PageRow {
+                    left,
+                    right,
+                    has_right: true,
+                });
+            } else {
+                rows.push(PageRow {
+                    left: left.clone(),
+                    right: left,
+                    has_right: false,
+                });
+            }
+        }
+        ui.set_page_rows(ModelRc::new(VecModel::from(rows)));
     }
 
     pub fn refresh_saved_pdfs(&self, ui: &MainWindow) {
@@ -367,7 +435,7 @@ pub fn bind_ui_callbacks(
                 Err(err) => {
                     drop(st);
                     if let Some(ui) = weak.upgrade() {
-                        ui.set_status_message(format!("{err}").into());
+                        show_toast(&ui, format!("{err}"));
                     }
                     on_capture_photo();
                 }
@@ -397,13 +465,15 @@ pub fn bind_ui_callbacks(
         let weak = ui.as_weak();
         ui.on_select_quality(move |idx| {
             let mut st = state.borrow_mut();
+            let q = index_to_quality(idx);
             if let Some(active) = st.active_page_idx {
                 if let Some(page) = st.document.pages.get_mut(active) {
-                    page.config.quality = index_to_quality(idx);
+                    page.config.quality = q;
                 }
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
+                show_toast(&ui, format!("Quality: {}", quality_label(q)));
             }
         });
     }
@@ -412,24 +482,33 @@ pub fn bind_ui_callbacks(
         let weak = ui.as_weak();
         ui.on_select_paper(move |idx| {
             let mut st = state.borrow_mut();
+            let paper = index_to_paper(idx);
             if let Some(active) = st.active_page_idx {
                 if let Some(page) = st.document.pages.get_mut(active) {
-                    page.config.paper_size = index_to_paper(idx);
+                    page.config.paper_size = paper;
                 }
             }
             if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
                 st.refresh_page_list(&ui);
+                show_toast(&ui, format!("Paper: {}", paper.label()));
             }
         });
     }
     {
         let state = Rc::clone(&state);
+        let weak = ui.as_weak();
         ui.on_select_orientation(move |idx| {
             let mut st = state.borrow_mut();
+            let ori = index_to_orientation(idx);
             if let Some(active) = st.active_page_idx {
                 if let Some(page) = st.document.pages.get_mut(active) {
-                    page.config.orientation = index_to_orientation(idx);
+                    page.config.orientation = ori;
                 }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                show_toast(&ui, format!("Orientation: {}", orientation_label(ori)));
             }
         });
     }
@@ -463,7 +542,8 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
-                ui.set_status_message("Auto-alignment applied".into());
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Auto-alignment applied");
             }
         });
     }
@@ -502,7 +582,8 @@ pub fn bind_ui_callbacks(
             if let Some(ui) = weak.upgrade() {
                 AppController::sync_crop_quad_to_ui(&ui, &full);
                 st.refresh_preview(&ui);
-                ui.set_status_message("Crop reset to full frame".into());
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Crop reset to full frame");
             }
         });
     }
@@ -529,11 +610,14 @@ pub fn bind_ui_callbacks(
                 }
                 if let Some(ui) = weak.upgrade() {
                     AppController::sync_crop_quad_to_ui(&ui, &det.quad);
-                    ui.set_status_message(if det.is_fallback {
-                        "No clear edges found — using full frame".into()
-                    } else {
-                        "Document edges detected".into()
-                    });
+                    show_toast(
+                        &ui,
+                        if det.is_fallback {
+                            "No clear edges found — using full frame"
+                        } else {
+                            "Document edges detected"
+                        },
+                    );
                 }
             }
         });
@@ -563,10 +647,11 @@ pub fn bind_ui_callbacks(
                 }
                 if let Some(ui) = weak.upgrade() {
                     st.refresh_preview(&ui);
-                    ui.set_status_message("Perspective crop applied".into());
+                    st.refresh_page_list(&ui);
+                    show_toast(&ui, "Perspective crop applied");
                 }
             } else if let Some(ui) = weak.upgrade() {
-                ui.set_status_message("Invalid crop corners — keep quad convex".into());
+                show_toast(&ui, "Invalid crop corners — keep quad convex");
             }
         });
     }
@@ -603,7 +688,8 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
-                ui.set_status_message("Adjustments reset".into());
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Adjustments reset");
             }
         });
     }
@@ -672,7 +758,7 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_page_list(&ui);
-                ui.set_status_message("Layout applied to all pages".into());
+                show_toast(&ui, "Layout applied to all pages");
             }
         });
     }
@@ -700,6 +786,7 @@ pub fn bind_ui_callbacks(
             let mut st = state.borrow_mut();
             if let Some(id) = st.document.pages.get(idx as usize).map(|p| p.id.clone()) {
                 let _ = st.document.delete_page(&id);
+                st.thumbnails.remove(&id);
                 st.active_page_idx = if st.document.pages.is_empty() {
                     None
                 } else {
@@ -707,8 +794,9 @@ pub fn bind_ui_callbacks(
                 };
             }
             if let Some(ui) = weak.upgrade() {
-                st.refresh_page_list(&ui);
                 st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, "Page deleted");
             }
         });
     }
@@ -718,10 +806,16 @@ pub fn bind_ui_callbacks(
         ui.on_page_duplicate(move |idx| {
             let mut st = state.borrow_mut();
             if let Some(id) = st.document.pages.get(idx as usize).map(|p| p.id.clone()) {
-                let _ = st.document.duplicate_page(&id);
+                let thumb = st.thumbnails.get(&id).cloned();
+                if let Ok(new_id) = st.document.duplicate_page(&id) {
+                    if let Some(t) = thumb {
+                        st.thumbnails.insert(new_id, t);
+                    }
+                }
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_page_list(&ui);
+                show_toast(&ui, "Page duplicated");
             }
         });
     }
@@ -767,7 +861,7 @@ pub fn bind_ui_callbacks(
             };
             if let Some(ui) = weak.upgrade() {
                 ui.set_is_busy(true);
-                ui.set_status_message("Generating PDF...".into());
+                show_toast(&ui, "Generating PDF...");
             }
             let opts = PdfExportOptions {
                 output_path: out_path,
@@ -836,12 +930,10 @@ pub fn bind_ui_callbacks(
                                         .into(),
                                     );
                                 }
-                                ui.set_status_message(
-                                    format!("Saved PDF ({size_str})").into(),
-                                );
+                                show_toast(&ui, format!("Saved PDF ({size_str})"));
                             }
                             Err(err) => {
-                                ui.set_status_message(format!("Export error: {err}").into());
+                                show_toast(&ui, format!("Export error: {err}"));
                             }
                         }
                     }
@@ -885,12 +977,12 @@ pub fn bind_ui_callbacks(
                     st.save_settings();
                     if let Some(ui) = weak.upgrade() {
                         apply_theme_to_ui(&ui, &st.settings, st.system_is_dark);
-                        ui.set_status_message("Accent colour updated".into());
+                        show_toast(&ui, "Accent colour updated");
                     }
                 }
                 Err(err) => {
                     if let Some(ui) = weak.upgrade() {
-                        ui.set_status_message(format!("{err}").into());
+                        show_toast(&ui, format!("{err}"));
                     }
                 }
             }
@@ -905,7 +997,7 @@ pub fn bind_ui_callbacks(
             st.save_settings();
             if let Some(ui) = weak.upgrade() {
                 apply_theme_to_ui(&ui, &st.settings, st.system_is_dark);
-                ui.set_status_message("Accent colour reset to default Blue".into());
+                show_toast(&ui, "Accent colour reset to default Blue");
             }
         });
     }
@@ -920,7 +1012,7 @@ pub fn bind_ui_callbacks(
             };
             if let Some(ui) = weak.upgrade() {
                 st.refresh_storage_summary(&ui);
-                ui.set_status_message(msg.into());
+                show_toast(&ui, msg);
             }
         });
     }
@@ -1002,5 +1094,21 @@ fn index_to_orientation(i: i32) -> PageOrientation {
         0 => PageOrientation::Portrait,
         1 => PageOrientation::Landscape,
         _ => PageOrientation::Auto,
+    }
+}
+
+fn orientation_label(o: PageOrientation) -> &'static str {
+    match o {
+        PageOrientation::Portrait => "Portrait",
+        PageOrientation::Landscape => "Landscape",
+        PageOrientation::Auto => "Auto",
+    }
+}
+
+fn quality_label(q: QualityPreset) -> &'static str {
+    match q {
+        QualityPreset::Low => "Low",
+        QualityPreset::Medium => "Medium",
+        QualityPreset::High => "High",
     }
 }

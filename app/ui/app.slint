@@ -5,10 +5,15 @@ export { Theme }
 export struct PageSummary {
     id: string,
     index: int,
-    label: string,
-    filter: string,
-    paper: string,
+    has-thumbnail: bool,
+    thumbnail: image,
     selected: bool,
+}
+
+export struct PageRow {
+    left: PageSummary,
+    right: PageSummary,
+    has-right: bool,
 }
 
 export struct SavedPdfSummary {
@@ -23,6 +28,105 @@ export struct AccentPresetItem {
     col: color,
 }
 
+component PageGridCard inherits M3Card {
+    in property <PageSummary> page;
+    callback open-edit(int);
+    callback move-prev(int);
+    callback move-next(int);
+    callback duplicate(int);
+    callback delete(int);
+
+    border-width: root.page.selected ? 2px : 1px;
+    border-color: root.page.selected ? Theme.primary : Theme.outline.with-alpha(0.32);
+
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+
+        // Thumbnail preview frame (3:4 portrait aspect ratio)
+        thumb-box := Rectangle {
+            height: 184px;
+            border-radius: 10px;
+            background: Theme.is-dark ? #0B0D12 : Theme.surface-variant;
+            clip: true;
+
+            TouchArea {
+                clicked => { root.open-edit(root.page.index); }
+            }
+
+            if root.page.has-thumbnail: Image {
+                width: 100%;
+                height: 100%;
+                source: root.page.thumbnail;
+                image-fit: contain;
+            }
+
+            if !root.page.has-thumbnail: M3Icon {
+                name: "pdf";
+                size: 32px;
+                tint: Theme.secondary-text;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+
+            // Clean page number badge in bottom-right corner
+            Rectangle {
+                x: parent.width - self.width - 8px;
+                y: parent.height - self.height - 8px;
+                min-width: 26px;
+                height: 24px;
+                border-radius: 12px;
+                background: #000000.with-alpha(0.72);
+                border-width: 1px;
+                border-color: #FFFFFF.with-alpha(0.25);
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    alignment: center;
+                    Text {
+                        text: root.page.index + 1;
+                        color: #FFFFFF;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Compact icon-only action strip beneath thumbnail
+        HorizontalLayout {
+            spacing: 4px;
+            M3OutlinedButton {
+                icon: "left";
+                height: 32px;
+                horizontal-stretch: 1;
+                clicked => { root.move-prev(root.page.index); }
+            }
+            M3OutlinedButton {
+                icon: "right";
+                height: 32px;
+                horizontal-stretch: 1;
+                clicked => { root.move-next(root.page.index); }
+            }
+            M3OutlinedButton {
+                icon: "copy";
+                height: 32px;
+                horizontal-stretch: 1;
+                clicked => { root.duplicate(root.page.index); }
+            }
+            M3OutlinedButton {
+                icon: "delete";
+                destructive: true;
+                height: 32px;
+                horizontal-stretch: 1;
+                clicked => { root.delete(root.page.index); }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "ASAP-PDF";
     background: Theme.background;
@@ -31,6 +135,7 @@ export component MainWindow inherits Window {
     // Navigation: 0=Home, 1=Camera, 2=Editor, 3=Pages, 4=Export, 5=Settings
     in-out property <int> active-screen: 0;
     in-out property <string> status-message: "";
+    in-out property <bool> toast-visible: false;
     in-out property <bool> is-busy: false;
 
     // Android system bar safe-area insets (dp)
@@ -68,6 +173,9 @@ export component MainWindow inherits Window {
     in-out property <image> editor-original-image;
     in-out property <bool> has-editor-original: false;
     in-out property <float> editor-original-aspect: 0.75;
+    in-out property <float> editor-paper-aspect: 0.707;
+    in-out property <bool> editor-has-paper-frame: true;
+    in-out property <string> editor-layout-label: "A4 • Auto • High";
     in-out property <float> crop-tl-x: 0.05;
     in-out property <float> crop-tl-y: 0.05;
     in-out property <float> crop-tr-x: 0.95;
@@ -97,7 +205,7 @@ export component MainWindow inherits Window {
     in-out property <int> theme-mode: 2; // 0=Light, 1=Dark, 2=System
     in-out property <string> accent-hex-input: "#2563EB";
     in-out property <string> storage-summary: "0 B used";
-    in-out property <[PageSummary]> pages: [];
+    in-out property <[PageRow]> page-rows: [];
     in-out property <[SavedPdfSummary]> saved-pdfs: [];
     in-out property <[AccentPresetItem]> accent-presets: [];
 
@@ -139,8 +247,18 @@ export component MainWindow inherits Window {
     callback reset-accent-clicked();
     callback cleanup-temp-clicked();
 
+    animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
     function navigate-to(screen: int) {
         if (root.active-screen != screen) {
+            if (root.active-screen == 2 && root.editor-tab == 0 && root.has-editor-original) {
+                root.apply-crop-clicked(
+                    root.crop-tl-x, root.crop-tl-y,
+                    root.crop-tr-x, root.crop-tr-y,
+                    root.crop-br-x, root.crop-br-y,
+                    root.crop-bl-x, root.crop-bl-y
+                );
+            }
             root.active-screen = screen;
             root.set-camera-active(screen == 1);
         } else if (screen == 1) {
@@ -149,11 +267,12 @@ export component MainWindow inherits Window {
     }
 
     VerticalLayout {
-        // Top App Bar (safe-area aware)
+        // Top App Bar (safe-area aware, perfectly vertically aligned)
         Rectangle {
-            height: 56px + root.top-inset * 1px;
+            height: 52px + root.top-inset * 1px;
+            vertical-stretch: 0;
             background: Theme.surface;
-            border-width: 0px;
+            animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
             HorizontalLayout {
                 padding-top: root.top-inset * 1px;
@@ -173,6 +292,7 @@ export component MainWindow inherits Window {
                                   root.active-screen == 3 ? "pages" :
                                   root.active-screen == 4 ? "export" : "settings";
                             size: 22px;
+                            active: true;
                             tint: Theme.primary;
                         }
                     }
@@ -189,21 +309,24 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle {
-                    visible: root.page-count > 0;
-                    height: 28px;
-                    border-radius: 14px;
-                    background: Theme.primary-container;
-                    y: (parent.height - self.height) / 2;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        Text {
-                            text: root.page-count + (root.page-count == 1 ? " page" : " pages");
-                            color: Theme.on-primary-container;
-                            font-size: 12px;
-                            font-weight: 700;
-                            vertical-alignment: center;
+                // Page count badge properly vertically centered below status bar
+                if root.page-count > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.primary-container;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: center;
+                            Text {
+                                text: root.page-count + (root.page-count == 1 ? " page" : " pages");
+                                color: Theme.on-primary-container;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
@@ -218,7 +341,7 @@ export component MainWindow inherits Window {
         }
 
         // Main content area
-        Rectangle {
+        content-host := Rectangle {
             vertical-stretch: 1;
             background: Theme.background;
             clip: true;
@@ -257,9 +380,7 @@ export component MainWindow inherits Window {
                                     text: "New Scan";
                                     icon: "camera";
                                     horizontal-stretch: 1;
-                                    clicked => {
-                                        root.navigate-to(1);
-                                    }
+                                    clicked => { root.navigate-to(1); }
                                 }
                                 M3OutlinedButton {
                                     text: "Gallery";
@@ -284,11 +405,9 @@ export component MainWindow inherits Window {
                             padding: 24px;
                             spacing: 10px;
                             alignment: center;
-                            M3Icon {
-                                name: "pdf";
-                                size: 32px;
-                                tint: Theme.secondary-text;
-                                x: (parent.width - self.width) / 2;
+                            HorizontalLayout {
+                                alignment: center;
+                                M3Icon { name: "pdf"; size: 32px; tint: Theme.secondary-text; }
                             }
                             Text {
                                 text: "No saved PDFs yet.\nTap New Scan or Gallery to create your first PDF.";
@@ -308,11 +427,7 @@ export component MainWindow inherits Window {
                                 spacing: 10px;
                                 VerticalLayout {
                                     alignment: center;
-                                    M3Icon {
-                                        name: "pdf";
-                                        size: 24px;
-                                        tint: Theme.primary;
-                                    }
+                                    M3Icon { name: "pdf"; size: 24px; tint: Theme.primary; }
                                 }
                                 VerticalLayout {
                                     horizontal-stretch: 1;
@@ -362,7 +477,6 @@ export component MainWindow inherits Window {
                     background: #0D0F14;
                     clip: true;
 
-                    // Compute exact rendered image rect so the detection quad aligns pixel-accurately.
                     property <length> img-w: min(self.width, self.height * max(root.camera-aspect, 0.25));
                     property <length> img-h: min(self.height, self.width / max(root.camera-aspect, 0.25));
 
@@ -379,7 +493,6 @@ export component MainWindow inherits Window {
                             image-fit: fill;
                         }
 
-                        // Live document boundary quadrilateral box
                         if root.auto-crop && root.det-confidence > 0.15: Path {
                             width: 100%;
                             height: 100%;
@@ -399,42 +512,32 @@ export component MainWindow inherits Window {
                             Close {}
                         }
 
-                        // Corner handle dots
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
                             x: root.tl-x * parent.width - 8px;
                             y: root.tl-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
-                            background: #FFFFFF;
-                            border-width: 3px;
-                            border-color: Theme.primary;
+                            background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
                             x: root.tr-x * parent.width - 8px;
                             y: root.tr-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
-                            background: #FFFFFF;
-                            border-width: 3px;
-                            border-color: Theme.primary;
+                            background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
                             x: root.br-x * parent.width - 8px;
                             y: root.br-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
-                            background: #FFFFFF;
-                            border-width: 3px;
-                            border-color: Theme.primary;
+                            background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
                             x: root.bl-x * parent.width - 8px;
                             y: root.bl-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
-                            background: #FFFFFF;
-                            border-width: 3px;
-                            border-color: Theme.primary;
+                            background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                     }
 
-                    // Status pill overlay
                     if root.has-camera-preview && root.auto-crop: Rectangle {
                         x: (parent.width - self.width) / 2;
                         y: 12px;
@@ -447,11 +550,7 @@ export component MainWindow inherits Window {
                             spacing: 6px;
                             if root.det-confidence > 0.15: VerticalLayout {
                                 alignment: center;
-                                M3Icon {
-                                    name: "check";
-                                    size: 14px;
-                                    tint: #60A5FA;
-                                }
+                                M3Icon { name: "check"; size: 14px; tint: #60A5FA; }
                             }
                             Text {
                                 text: root.det-confidence > 0.15 ?
@@ -468,11 +567,9 @@ export component MainWindow inherits Window {
                     if !root.has-camera-preview: VerticalLayout {
                         alignment: center;
                         spacing: 10px;
-                        M3Icon {
-                            name: "camera";
-                            size: 40px;
-                            tint: #94A3B8;
-                            x: (parent.width - self.width) / 2;
+                        HorizontalLayout {
+                            alignment: center;
+                            M3Icon { name: "camera"; size: 40px; tint: #94A3B8; }
                         }
                         Text {
                             text: root.camera-status;
@@ -490,8 +587,8 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Balanced 2x2 or 4-chip camera toolbar
                 HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 8px;
                     M3Chip {
                         label: root.flash-on ? "Flash On" : "Flash";
@@ -523,11 +620,11 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Shutter bar (symmetrical 3 columns)
                 HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 12px;
                     padding-top: 2px;
-                    padding-bottom: 4px;
+                    padding-bottom: 2px;
                     alignment: space-between;
 
                     VerticalLayout {
@@ -541,19 +638,25 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Rectangle {
+                    shutter-btn := Rectangle {
                         width: 68px;
                         height: 68px;
-                        border-radius: 34px;
-                        background: Theme.primary;
+                        border-radius: shutter-touch.pressed ? 24px : 34px;
+                        background: shutter-touch.pressed ? Theme.primary.darker(0.15) : Theme.primary;
                         border-width: 4px;
                         border-color: Theme.primary-container;
-                        TouchArea {
+                        animate border-radius {
+                            duration: 220ms;
+                            easing: cubic-bezier(0.34, 1.56, 0.64, 1.0);
+                        }
+                        animate background { duration: 160ms; easing: ease-out; }
+                        shutter-touch := TouchArea {
                             clicked => { root.capture-clicked(); }
                         }
                         M3Icon {
                             name: "camera";
                             size: 26px;
+                            pressed: shutter-touch.pressed;
                             tint: Theme.on-primary;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
@@ -573,190 +676,235 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // === SCREEN 2: EDITOR (Big preview + subfolder menus + icon rail) ===
+            // === SCREEN 2: EDITOR (Big preview + zero gap + subfolder drawer + icon rail) ===
             if root.active-screen == 2: VerticalLayout {
+                width: 100%;
+                height: 100%;
                 spacing: 0px;
 
-                // Large flexible preview area
-                Rectangle {
+                // Large flexible preview stage filling ALL available space
+                editor-stage := Rectangle {
                     vertical-stretch: 1;
-                    background: Theme.background;
+                    background: Theme.is-dark ? #0B0D12 : Theme.surface-variant;
+                    clip: true;
 
-                    editor-stage := Rectangle {
-                        x: 10px;
-                        y: 10px;
-                        width: parent.width - 20px;
-                        height: parent.height - 20px;
-                        border-radius: 16px;
-                        background: Theme.is-dark ? #0D0F14 : Theme.surface-variant;
+                    // Empty state
+                    if !root.has-preview && !root.has-editor-original: VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            alignment: center;
+                            M3Icon { name: "edit"; size: 36px; tint: Theme.secondary-text; }
+                        }
+                        Text {
+                            text: "No page loaded — scan or import a page first.";
+                            color: Theme.secondary-text;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    // Processed preview inside live paper-size & orientation sheet frame
+                    if root.editor-tab != 0 && root.has-preview: paper-sheet := Rectangle {
+                        property <length> max-w: editor-stage.width - 28px;
+                        property <length> max-h: editor-stage.height - 28px;
+                        property <length> target-w: min(self.max-w, self.max-h * max(root.editor-paper-aspect, 0.25));
+                        property <length> target-h: min(self.max-h, self.max-w / max(root.editor-paper-aspect, 0.25));
+                        width: root.editor-has-paper-frame ? self.target-w : self.max-w;
+                        height: root.editor-has-paper-frame ? self.target-h : self.max-h;
+                        x: (editor-stage.width - self.width) / 2;
+                        y: (editor-stage.height - self.height) / 2;
+                        background: root.editor-has-paper-frame ? #FFFFFF : transparent;
+                        border-radius: root.editor-has-paper-frame ? 6px : 0px;
+                        border-width: root.editor-has-paper-frame ? 1px : 0px;
+                        border-color: #000000.with-alpha(0.18);
                         clip: true;
 
-                        // Empty state
-                        if !root.has-preview && !root.has-editor-original: VerticalLayout {
-                            alignment: center;
-                            spacing: 10px;
-                            HorizontalLayout {
-                                alignment: center;
-                                M3Icon { name: "edit"; size: 36px; tint: Theme.secondary-text; }
-                            }
-                            Text {
-                                text: "No page loaded — scan or import a page first.";
-                                color: Theme.secondary-text;
-                                font-size: 13px;
-                                horizontal-alignment: center;
-                            }
+                        animate width, height {
+                            duration: 280ms;
+                            easing: cubic-bezier(0.34, 1.56, 0.64, 1.0);
                         }
 
-                        // Processed preview (Filter / Adjust / Rotate / Layout tabs)
-                        if root.editor-tab != 0 && root.has-preview: Image {
+                        Image {
                             width: 100%;
                             height: 100%;
                             source: root.preview-image;
                             image-fit: contain;
                         }
+                    }
 
-                        // Interactive manual perspective crop overlay (Crop tab)
-                        if root.editor-tab == 0 && root.has-editor-original: crop-box := Rectangle {
-                            property <length> img-w: min(editor-stage.width - 20px, (editor-stage.height - 20px) * max(root.editor-original-aspect, 0.25));
-                            property <length> img-h: min(editor-stage.height - 20px, (editor-stage.width - 20px) / max(root.editor-original-aspect, 0.25));
-                            width: self.img-w;
-                            height: self.img-h;
-                            x: (editor-stage.width - self.width) / 2;
-                            y: (editor-stage.height - self.height) / 2;
+                    // Interactive manual perspective crop overlay (Crop tab)
+                    if root.editor-tab == 0 && root.has-editor-original: crop-box := Rectangle {
+                        property <length> max-w: editor-stage.width - 56px;
+                        property <length> max-h: editor-stage.height - 72px;
+                        width: min(self.max-w, self.max-h * max(root.editor-original-aspect, 0.25));
+                        height: min(self.max-h, self.max-w / max(root.editor-original-aspect, 0.25));
+                        x: (editor-stage.width - self.width) / 2;
+                        y: (editor-stage.height - self.height) / 2 + 12px;
 
-                            Image {
-                                width: 100%;
-                                height: 100%;
-                                source: root.editor-original-image;
-                                image-fit: fill;
-                            }
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.editor-original-image;
+                            image-fit: fill;
+                        }
 
-                            // Quadrilateral perspective selection box
-                            Path {
-                                width: 100%;
-                                height: 100%;
-                                viewbox-x: 0;
-                                viewbox-y: 0;
-                                viewbox-width: 1;
-                                viewbox-height: 1;
-                                fit: fill;
-                                fill: Theme.primary.with-alpha(0.18);
-                                stroke: Theme.primary;
-                                stroke-width: 2.5px;
+                        Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 1;
+                            viewbox-height: 1;
+                            fit: fill;
+                            fill: Theme.primary.with-alpha(0.18);
+                            stroke: Theme.primary;
+                            stroke-width: 2.5px;
 
-                                MoveTo { x: root.crop-tl-x; y: root.crop-tl-y; }
-                                LineTo { x: root.crop-tr-x; y: root.crop-tr-y; }
-                                LineTo { x: root.crop-br-x; y: root.crop-br-y; }
-                                LineTo { x: root.crop-bl-x; y: root.crop-bl-y; }
-                                Close {}
-                            }
+                            MoveTo { x: root.crop-tl-x; y: root.crop-tl-y; }
+                            LineTo { x: root.crop-tr-x; y: root.crop-tr-y; }
+                            LineTo { x: root.crop-br-x; y: root.crop-br-y; }
+                            LineTo { x: root.crop-bl-x; y: root.crop-bl-y; }
+                            Close {}
+                        }
 
-                            // Draggable Top-Left handle (48x48 touch target)
+                        // Top-Left draggable corner
+                        Rectangle {
+                            x: root.crop-tl-x * crop-box.width - 24px;
+                            y: root.crop-tl-y * crop-box.height - 24px;
+                            width: 48px; height: 48px; background: transparent;
                             Rectangle {
-                                x: root.crop-tl-x * crop-box.width - 24px;
-                                y: root.crop-tl-y * crop-box.height - 24px;
-                                width: 48px; height: 48px;
-                                background: transparent;
-                                Rectangle {
-                                    x: 13px; y: 13px;
-                                    width: 22px; height: 22px; border-radius: 11px;
-                                    background: #FFFFFF;
-                                    border-width: 3px; border-color: Theme.primary;
-                                }
-                                TouchArea {
-                                    moved => {
-                                        root.crop-tl-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
-                                        root.crop-tl-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
-                                    }
-                                }
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: tl-ta.pressed ? 38px : 22px; height: tl-ta.pressed ? 38px : 22px;
+                                border-radius: self.width / 2;
+                                background: Theme.primary.with-alpha(tl-ta.pressed ? 0.28 : 0.0);
+                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             }
-
-                            // Draggable Top-Right handle
                             Rectangle {
-                                x: root.crop-tr-x * crop-box.width - 24px;
-                                y: root.crop-tr-y * crop-box.height - 24px;
-                                width: 48px; height: 48px;
-                                background: transparent;
-                                Rectangle {
-                                    x: 13px; y: 13px;
-                                    width: 22px; height: 22px; border-radius: 11px;
-                                    background: #FFFFFF;
-                                    border-width: 3px; border-color: Theme.primary;
-                                }
-                                TouchArea {
-                                    moved => {
-                                        root.crop-tr-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
-                                        root.crop-tr-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
-                                    }
-                                }
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: tl-ta.pressed ? 26px : 22px; height: tl-ta.pressed ? 26px : 22px;
+                                border-radius: self.width / 2;
+                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                             }
-
-                            // Draggable Bottom-Right handle
-                            Rectangle {
-                                x: root.crop-br-x * crop-box.width - 24px;
-                                y: root.crop-br-y * crop-box.height - 24px;
-                                width: 48px; height: 48px;
-                                background: transparent;
-                                Rectangle {
-                                    x: 13px; y: 13px;
-                                    width: 22px; height: 22px; border-radius: 11px;
-                                    background: #FFFFFF;
-                                    border-width: 3px; border-color: Theme.primary;
-                                }
-                                TouchArea {
-                                    moved => {
-                                        root.crop-br-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
-                                        root.crop-br-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
-                                    }
-                                }
-                            }
-
-                            // Draggable Bottom-Left handle
-                            Rectangle {
-                                x: root.crop-bl-x * crop-box.width - 24px;
-                                y: root.crop-bl-y * crop-box.height - 24px;
-                                width: 48px; height: 48px;
-                                background: transparent;
-                                Rectangle {
-                                    x: 13px; y: 13px;
-                                    width: 22px; height: 22px; border-radius: 11px;
-                                    background: #FFFFFF;
-                                    border-width: 3px; border-color: Theme.primary;
-                                }
-                                TouchArea {
-                                    moved => {
-                                        root.crop-bl-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
-                                        root.crop-bl-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
-                                    }
+                            tl-ta := TouchArea {
+                                moved => {
+                                    root.crop-tl-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                    root.crop-tl-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
                                 }
                             }
                         }
 
-                        // Subtle mode badge top-left
-                        if root.has-preview: Rectangle {
-                            x: 10px;
-                            y: 10px;
-                            height: 26px;
-                            border-radius: 13px;
-                            background: #000000.with-alpha(0.55);
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                Text {
-                                    text: root.editor-tab == 0 ? "Drag corners to crop" : root.current-page-label;
-                                    color: #FFFFFF;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
+                        // Top-Right draggable corner
+                        Rectangle {
+                            x: root.crop-tr-x * crop-box.width - 24px;
+                            y: root.crop-tr-y * crop-box.height - 24px;
+                            width: 48px; height: 48px; background: transparent;
+                            Rectangle {
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: tr-ta.pressed ? 38px : 22px; height: tr-ta.pressed ? 38px : 22px;
+                                border-radius: self.width / 2;
+                                background: Theme.primary.with-alpha(tr-ta.pressed ? 0.28 : 0.0);
+                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                            }
+                            Rectangle {
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: tr-ta.pressed ? 26px : 22px; height: tr-ta.pressed ? 26px : 22px;
+                                border-radius: self.width / 2;
+                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                            }
+                            tr-ta := TouchArea {
+                                moved => {
+                                    root.crop-tr-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                    root.crop-tr-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
                                 }
+                            }
+                        }
+
+                        // Bottom-Right draggable corner
+                        Rectangle {
+                            x: root.crop-br-x * crop-box.width - 24px;
+                            y: root.crop-br-y * crop-box.height - 24px;
+                            width: 48px; height: 48px; background: transparent;
+                            Rectangle {
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: br-ta.pressed ? 38px : 22px; height: br-ta.pressed ? 38px : 22px;
+                                border-radius: self.width / 2;
+                                background: Theme.primary.with-alpha(br-ta.pressed ? 0.28 : 0.0);
+                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                            }
+                            Rectangle {
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: br-ta.pressed ? 26px : 22px; height: br-ta.pressed ? 26px : 22px;
+                                border-radius: self.width / 2;
+                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                            }
+                            br-ta := TouchArea {
+                                moved => {
+                                    root.crop-br-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                    root.crop-br-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
+                                }
+                            }
+                        }
+
+                        // Bottom-Left draggable corner
+                        Rectangle {
+                            x: root.crop-bl-x * crop-box.width - 24px;
+                            y: root.crop-bl-y * crop-box.height - 24px;
+                            width: 48px; height: 48px; background: transparent;
+                            Rectangle {
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: bl-ta.pressed ? 38px : 22px; height: bl-ta.pressed ? 38px : 22px;
+                                border-radius: self.width / 2;
+                                background: Theme.primary.with-alpha(bl-ta.pressed ? 0.28 : 0.0);
+                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                            }
+                            Rectangle {
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                width: bl-ta.pressed ? 26px : 22px; height: bl-ta.pressed ? 26px : 22px;
+                                border-radius: self.width / 2;
+                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                            }
+                            bl-ta := TouchArea {
+                                moved => {
+                                    root.crop-bl-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                    root.crop-bl-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
+                                }
+                            }
+                        }
+                    }
+
+                    // Clean centered mode badge (never overlaps crop handles!)
+                    if root.has-preview: Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: 8px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: #000000.with-alpha(0.58);
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.editor-tab == 0 ? "Drag corners to crop" :
+                                      root.editor-tab == 4 ? root.editor-layout-label :
+                                      root.current-page-label;
+                                color: #FFFFFF;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
                             }
                         }
                     }
                 }
 
-                // Active Subfolder Menu Drawer (compact, right above tool icon rail)
+                // Compact Subfolder Drawer (strictly vertical-stretch: 0 so ZERO dead gap!)
                 Rectangle {
+                    vertical-stretch: 0;
                     background: Theme.card;
+                    animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
                     Rectangle {
                         y: 0px;
@@ -802,7 +950,6 @@ export component MainWindow inherits Window {
                         padding-right: 12px;
                         padding-top: 10px;
                         padding-bottom: 10px;
-                        spacing: 8px;
                         HorizontalLayout {
                             spacing: 6px;
                             M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-filter == 0; clicked => { root.select-filter(0); } }
@@ -819,7 +966,7 @@ export component MainWindow inherits Window {
                         padding-right: 12px;
                         padding-top: 8px;
                         padding-bottom: 8px;
-                        spacing: 2px;
+                        spacing: 0px;
                         M3Slider {
                             label: "Bright";
                             minimum: -1.0; maximum: 1.0;
@@ -852,9 +999,9 @@ export component MainWindow inherits Window {
                             alignment: end;
                             padding-top: 2px;
                             M3OutlinedButton {
-                                text: "Reset Adjustments";
+                                text: "Reset";
                                 icon: "reset";
-                                height: 34px;
+                                height: 32px;
                                 clicked => { root.reset-adjustments-clicked(); }
                             }
                         }
@@ -874,7 +1021,7 @@ export component MainWindow inherits Window {
                             M3OutlinedButton { text: "Reset"; icon: "reset"; horizontal-stretch: 1; clicked => { root.reset-rotation-clicked(); } }
                         }
                         HorizontalLayout {
-                            spacing: 8px;
+                            spacing: 6px;
                             alignment: space-between;
                             M3OutlinedButton { text: "-1°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(-1.0); } }
                             M3OutlinedButton { text: "-0.2°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(-0.2); } }
@@ -883,7 +1030,7 @@ export component MainWindow inherits Window {
                                 color: Theme.on-surface;
                                 font-size: 13px;
                                 font-weight: 700;
-                                min-width: 48px;
+                                min-width: 46px;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
@@ -929,77 +1076,67 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Edit Page Tool Icon Rail (each icon above label, subfolder switcher)
-                Rectangle {
+                // Edit Page Tool Icon Rail (mathematically equal 1/5th spacing!)
+                tool-rail := Rectangle {
                     height: 62px;
+                    vertical-stretch: 0;
                     background: Theme.surface;
+                    animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                    property <length> slot-w: (self.width - 12px) / 5;
+
                     Rectangle {
-                        y: 0px;
-                        height: 1px;
-                        width: 100%;
+                        y: 0px; height: 1px; width: 100%;
                         background: Theme.outline.with-alpha(0.25);
                     }
-                    HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        padding-top: 4px;
-                        padding-bottom: 4px;
-                        spacing: 4px;
-                        M3ToolTab {
-                            label: "Crop";
-                            icon: "crop";
-                            active: root.editor-tab == 0;
-                            clicked => { root.editor-tab = 0; }
-                        }
-                        M3ToolTab {
-                            label: "Filter";
-                            icon: "filter";
-                            active: root.editor-tab == 1;
-                            clicked => {
-                                if (root.editor-tab == 0) {
-                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
-                                }
-                                root.editor-tab = 1;
+                    M3ToolTab {
+                        x: 6px + 0 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                        label: "Crop"; icon: "crop"; active: root.editor-tab == 0;
+                        clicked => { root.editor-tab = 0; }
+                    }
+                    M3ToolTab {
+                        x: 6px + 1 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                        label: "Filter"; icon: "filter"; active: root.editor-tab == 1;
+                        clicked => {
+                            if (root.editor-tab == 0 && root.has-editor-original) {
+                                root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
                             }
+                            root.editor-tab = 1;
                         }
-                        M3ToolTab {
-                            label: "Adjust";
-                            icon: "tune";
-                            active: root.editor-tab == 2;
-                            clicked => {
-                                if (root.editor-tab == 0) {
-                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
-                                }
-                                root.editor-tab = 2;
+                    }
+                    M3ToolTab {
+                        x: 6px + 2 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                        label: "Adjust"; icon: "tune"; active: root.editor-tab == 2;
+                        clicked => {
+                            if (root.editor-tab == 0 && root.has-editor-original) {
+                                root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
                             }
+                            root.editor-tab = 2;
                         }
-                        M3ToolTab {
-                            label: "Rotate";
-                            icon: "rotate";
-                            active: root.editor-tab == 3;
-                            clicked => {
-                                if (root.editor-tab == 0) {
-                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
-                                }
-                                root.editor-tab = 3;
+                    }
+                    M3ToolTab {
+                        x: 6px + 3 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                        label: "Rotate"; icon: "rotate"; active: root.editor-tab == 3;
+                        clicked => {
+                            if (root.editor-tab == 0 && root.has-editor-original) {
+                                root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
                             }
+                            root.editor-tab = 3;
                         }
-                        M3ToolTab {
-                            label: "Layout";
-                            icon: "pages";
-                            active: root.editor-tab == 4;
-                            clicked => {
-                                if (root.editor-tab == 0) {
-                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
-                                }
-                                root.editor-tab = 4;
+                    }
+                    M3ToolTab {
+                        x: 6px + 4 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                        label: "Layout"; icon: "pages"; active: root.editor-tab == 4;
+                        clicked => {
+                            if (root.editor-tab == 0 && root.has-editor-original) {
+                                root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
                             }
+                            root.editor-tab = 4;
                         }
                     }
                 }
             }
 
-            // === SCREEN 3: PAGE MANAGER ===
+            // === SCREEN 3: PAGE MANAGER (2-column preview thumbnail grid!) ===
             if root.active-screen == 3: Flickable {
                 width: 100%;
                 height: 100%;
@@ -1008,7 +1145,7 @@ export component MainWindow inherits Window {
 
                 pages-content := VerticalLayout {
                     width: parent.width;
-                    padding: 16px;
+                    padding: 14px;
                     spacing: 12px;
 
                     HorizontalLayout {
@@ -1028,15 +1165,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.pages.length == 0: M3Card {
+                    if root.page-rows.length == 0: M3Card {
                         VerticalLayout {
-                            padding: 24px;
+                            padding: 28px;
                             spacing: 10px;
-                            M3Icon {
-                                name: "pages";
-                                size: 32px;
-                                tint: Theme.secondary-text;
-                                x: (parent.width - self.width) / 2;
+                            HorizontalLayout {
+                                alignment: center;
+                                M3Icon { name: "pages"; size: 36px; tint: Theme.secondary-text; }
                             }
                             Text {
                                 text: "No pages yet. Scan or import pages to build your document.";
@@ -1048,58 +1183,29 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    for p in root.pages: M3Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-                            VerticalLayout {
-                                spacing: 2px;
-                                Text {
-                                    text: "Page " + (p.index + 1) + " — " + p.label;
-                                    color: Theme.on-surface;
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: p.filter + " • " + p.paper;
-                                    color: Theme.secondary-text;
-                                    font-size: 12px;
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3OutlinedButton {
-                                    text: "Edit";
-                                    icon: "edit";
-                                    horizontal-stretch: 2;
-                                    clicked => {
-                                        root.page-selected(p.index);
-                                        root.navigate-to(2);
-                                    }
-                                }
-                                M3OutlinedButton {
-                                    icon: "up";
-                                    horizontal-stretch: 1;
-                                    clicked => { root.page-move-up(p.index); }
-                                }
-                                M3OutlinedButton {
-                                    icon: "down";
-                                    horizontal-stretch: 1;
-                                    clicked => { root.page-move-down(p.index); }
-                                }
-                                M3OutlinedButton {
-                                    icon: "copy";
-                                    horizontal-stretch: 1;
-                                    clicked => { root.page-duplicate(p.index); }
-                                }
-                                M3OutlinedButton {
-                                    icon: "delete";
-                                    destructive: true;
-                                    horizontal-stretch: 1;
-                                    clicked => { root.page-delete(p.index); }
-                                }
-                            }
+                    for row in root.page-rows: HorizontalLayout {
+                        spacing: 12px;
+                        PageGridCard {
+                            horizontal-stretch: 1;
+                            page: row.left;
+                            open-edit(i) => { root.page-selected(i); root.navigate-to(2); }
+                            move-prev(i) => { root.page-move-up(i); }
+                            move-next(i) => { root.page-move-down(i); }
+                            duplicate(i) => { root.page-duplicate(i); }
+                            delete(i) => { root.page-delete(i); }
+                        }
+                        if row.has-right: PageGridCard {
+                            horizontal-stretch: 1;
+                            page: row.right;
+                            open-edit(i) => { root.page-selected(i); root.navigate-to(2); }
+                            move-prev(i) => { root.page-move-up(i); }
+                            move-next(i) => { root.page-move-down(i); }
+                            duplicate(i) => { root.page-duplicate(i); }
+                            delete(i) => { root.page-delete(i); }
+                        }
+                        if !row.has-right: Rectangle {
+                            horizontal-stretch: 1;
+                            background: transparent;
                         }
                     }
                 }
@@ -1132,9 +1238,7 @@ export component MainWindow inherits Window {
                                     text <=> root.export-filename;
                                     color: Theme.on-surface;
                                     font-size: 15px;
-                                    x: 12px;
-                                    y: 0px;
-                                    height: 100%;
+                                    x: 12px; y: 0px; height: 100%;
                                     width: parent.width - 24px;
                                     vertical-alignment: center;
                                 }
@@ -1162,11 +1266,7 @@ export component MainWindow inherits Window {
                                 spacing: 8px;
                                 VerticalLayout {
                                     alignment: center;
-                                    M3Icon {
-                                        name: "check";
-                                        size: 20px;
-                                        tint: Theme.primary;
-                                    }
+                                    M3Icon { name: "check"; size: 20px; tint: Theme.primary; }
                                 }
                                 Text {
                                     text: "PDF Ready (" + root.last-export-size + ")";
@@ -1232,12 +1332,13 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 alignment: space-between;
                                 for preset in root.accent-presets: Rectangle {
-                                    width: 28px;
-                                    height: 28px;
-                                    border-radius: 14px;
+                                    width: root.accent-hex-input == preset.hex ? 32px : 26px;
+                                    height: root.accent-hex-input == preset.hex ? 32px : 26px;
+                                    border-radius: self.width / 2;
                                     background: preset.col;
                                     border-width: root.accent-hex-input == preset.hex ? 3px : 1px;
                                     border-color: root.accent-hex-input == preset.hex ? Theme.on-surface : Theme.outline;
+                                    animate width, height { duration: 240ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
                                     TouchArea {
                                         clicked => {
                                             root.accent-hex-input = preset.hex;
@@ -1259,9 +1360,7 @@ export component MainWindow inherits Window {
                                         text <=> root.accent-hex-input;
                                         color: Theme.on-surface;
                                         font-size: 14px;
-                                        x: 12px;
-                                        y: 0px;
-                                        height: 100%;
+                                        x: 12px; y: 0px; height: 100%;
                                         width: parent.width - 24px;
                                         vertical-alignment: center;
                                     }
@@ -1311,52 +1410,91 @@ export component MainWindow inherits Window {
                             padding: 16px;
                             spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.3 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.4 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }
                 }
             }
-        }
 
-        // Status snackbar
-        if root.status-message != "": Rectangle {
-            height: 36px;
-            background: Theme.primary-container;
-            Text {
-                text: root.status-message;
-                color: Theme.on-primary-container;
-                font-size: 12px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                overflow: elide;
+            // Sleek floating springy toast pill (auto-dismissed, zero layout jump!)
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: root.toast-visible ? parent.height - self.height - 14px : parent.height + 12px;
+                opacity: root.toast-visible ? 1.0 : 0.0;
+                height: 34px;
+                border-radius: 17px;
+                background: #0F172A.with-alpha(0.92);
+                border-width: 1px;
+                border-color: Theme.primary.with-alpha(0.5);
+
+                animate y {
+                    duration: 280ms;
+                    easing: cubic-bezier(0.34, 1.56, 0.64, 1.0);
+                }
+                animate opacity {
+                    duration: 200ms;
+                    easing: ease-out;
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: center;
+                    Text {
+                        text: root.status-message;
+                        color: #FFFFFF;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
             }
         }
 
-        // Bottom Material 3 Navigation Bar (safe-area aware)
-        Rectangle {
+        // Bottom Material 3 Main Dock (mathematically guaranteed even 1/6th spacing!)
+        dock := Rectangle {
             height: 66px + root.bottom-inset * 1px;
+            vertical-stretch: 0;
             background: Theme.surface;
+            animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            property <length> slot-w: self.width / 6;
 
             Rectangle {
-                y: 0px;
-                height: 1px;
-                width: 100%;
+                y: 0px; height: 1px; width: 100%;
                 background: Theme.outline.with-alpha(0.25);
             }
 
-            HorizontalLayout {
-                padding-top: 6px;
-                padding-bottom: 6px + root.bottom-inset * 1px;
-                padding-left: 4px;
-                padding-right: 4px;
-                M3NavItem { label: "Home"; icon: "home"; active: root.active-screen == 0; clicked => { root.navigate-to(0); } }
-                M3NavItem { label: "Scan"; icon: "scan"; active: root.active-screen == 1; clicked => { root.navigate-to(1); } }
-                M3NavItem { label: "Edit"; icon: "edit"; active: root.active-screen == 2; clicked => { root.navigate-to(2); } }
-                M3NavItem { label: "Pages"; icon: "pages"; active: root.active-screen == 3; clicked => { root.navigate-to(3); } }
-                M3NavItem { label: "Export"; icon: "export"; active: root.active-screen == 4; clicked => { root.navigate-to(4); } }
-                M3NavItem { label: "Settings"; icon: "settings"; active: root.active-screen == 5; clicked => { root.navigate-to(5); } }
+            M3NavItem {
+                x: 0 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+                label: "Home"; icon: "home"; active: root.active-screen == 0;
+                clicked => { root.navigate-to(0); }
+            }
+            M3NavItem {
+                x: 1 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+                label: "Scan"; icon: "scan"; active: root.active-screen == 1;
+                clicked => { root.navigate-to(1); }
+            }
+            M3NavItem {
+                x: 2 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+                label: "Edit"; icon: "edit"; active: root.active-screen == 2;
+                clicked => { root.navigate-to(2); }
+            }
+            M3NavItem {
+                x: 3 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+                label: "Pages"; icon: "pages"; active: root.active-screen == 3;
+                clicked => { root.navigate-to(3); }
+            }
+            M3NavItem {
+                x: 4 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+                label: "Export"; icon: "export"; active: root.active-screen == 4;
+                clicked => { root.navigate-to(4); }
+            }
+            M3NavItem {
+                x: 5 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+                label: "Settings"; icon: "settings"; active: root.active-screen == 5;
+                clicked => { root.navigate-to(5); }
             }
         }
     }
