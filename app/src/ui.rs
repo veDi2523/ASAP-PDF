@@ -5,7 +5,7 @@ use crate::{AccentPresetItem, MainWindow, PageRow, PageSummary, SavedPdfSummary,
 use asap_core::crop::{CropHistory, CropQuad, Point2D};
 use asap_core::document_detection::detect_document;
 use asap_core::filters::{FilterAdjustments, FilterKind};
-use asap_core::image_processing::{downscale_if_needed, encode_jpeg_bytes, load_image};
+use asap_core::image_processing::{downscale_if_needed, encode_jpeg_bytes, load_image, QualityPreset};
 use asap_core::page_manager::{
     Document, DocumentPage, PageConfig, PageOrientation, PageScaling, PaperSize,
 };
@@ -24,6 +24,7 @@ use std::rc::Rc;
 
 thread_local! {
     static TOAST_TIMER: slint::Timer = slint::Timer::default();
+    static UI_STATE: RefCell<Option<Rc<RefCell<AppController>>>> = const { RefCell::new(None) };
 }
 
 /// Shows a sleek floating toast pill that auto-dismisses after 2.2s.
@@ -59,6 +60,8 @@ pub struct AppController {
     pub selected_pdfs_batch: HashSet<String>,
     /// When set, the next captured image replaces this page index instead of appending.
     pub retake_page_idx: Option<usize>,
+    /// Export compression level: 0=Low (best clarity), 1=Medium (balanced), 2=High (smallest PDF).
+    pub export_compression: i32,
 }
 
 impl AppController {
@@ -78,7 +81,61 @@ impl AppController {
             selected_pages_batch: HashSet::new(),
             selected_pdfs_batch: HashSet::new(),
             retake_page_idx: None,
+            export_compression: 1,
         }
+    }
+
+    /// Computes an estimated total PDF size in the background for the selected compression level.
+    pub fn refresh_export_estimate(&self, ui: &MainWindow) {
+        if self.document.pages.is_empty() {
+            ui.set_estimated_pdf_size("0 B".into());
+            ui.set_estimating_pdf_size(false);
+            return;
+        }
+        let doc = self.document.clone();
+        let preset = compression_to_preset(self.export_compression);
+        let max_edge = preset.max_long_edge();
+        let jpeg_q = preset.jpeg_quality();
+        let weak = ui.as_weak();
+        ui.set_estimating_pdf_size(true);
+        ui.set_estimated_pdf_size("Calculating...".into());
+
+        self.worker.submit(move || {
+            let total_pages = doc.pages.len();
+            // Sample up to 8 pages evenly so even 100+ page documents estimate rapidly.
+            let sample_count = total_pages.min(8);
+            let step = (total_pages as f32 / sample_count as f32).max(1.0);
+            let mut sampled_bytes = 0u64;
+            let mut actual_samples = 0u64;
+            for s in 0..sample_count {
+                let idx = ((s as f32 * step) as usize).min(total_pages - 1);
+                if let Some(page) = doc.pages.get(idx) {
+                    if let Ok(orig) = load_image(&page.original_path) {
+                        if let Ok(proc_img) = process_page_image(&orig, &page.config) {
+                            let scaled = downscale_if_needed(&proc_img, max_edge);
+                            if let Ok(bytes) = encode_jpeg_bytes(&scaled, jpeg_q) {
+                                sampled_bytes += bytes.len() as u64;
+                                actual_samples += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let est_label = if actual_samples > 0 {
+                let avg = sampled_bytes / actual_samples;
+                // Add ~2 KB PDF object overhead per page + 4 KB catalog overhead.
+                let est_total = avg * (total_pages as u64) + (total_pages as u64) * 2048 + 4096;
+                format!("~{}", format_file_size(est_total))
+            } else {
+                "Unavailable".to_string()
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_estimating_pdf_size(false);
+                    ui.set_estimated_pdf_size(est_label.into());
+                }
+            });
+        });
     }
 
     pub fn save_settings(&self) {
@@ -416,6 +473,10 @@ pub fn bind_ui_callbacks(
     on_open_pdf: impl Fn(&str) + 'static,
     on_share_pdf: impl Fn(&str) + 'static,
 ) {
+    UI_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(Rc::clone(&state));
+    });
+
     // Populate 9 Material You accent presets
     let presets: Vec<AccentPresetItem> = ACCENT_PRESETS
         .iter()
@@ -1057,17 +1118,49 @@ pub fn bind_ui_callbacks(
         });
     }
 
-    // Export PDF (runs on background worker)
+    // Export compression level (0=Low, 1=Medium, 2=High) & live estimate trigger
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_set_export_compression(move |level| {
+            let mut st = state.borrow_mut();
+            st.export_compression = level.clamp(0, 2);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_export_compression(st.export_compression);
+                st.refresh_export_estimate(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_request_export_estimate(move || {
+            let st = state.borrow();
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_export_estimate(&ui);
+            }
+        });
+    }
+
+    // Export PDF (runs on background worker, cleans up captures & temp files on success!)
     {
         let state = Rc::clone(&state);
         let weak = ui.as_weak();
         ui.on_export_pdf_clicked(move |filename| {
-            let (doc, out_path, title, storage) = {
+            let (doc, out_path, title, storage, compression) = {
                 let st = state.borrow();
                 let name = filename.to_string();
                 let path = st.storage.pdf_path(&name);
-                (st.document.clone(), path, name, st.storage.clone())
+                (
+                    st.document.clone(),
+                    path,
+                    name,
+                    st.storage.clone(),
+                    st.export_compression,
+                )
             };
+            let exported_originals: Vec<PathBuf> =
+                doc.pages.iter().map(|p| p.original_path.clone()).collect();
             if let Some(ui) = weak.upgrade() {
                 ui.set_is_busy(true);
                 show_toast(&ui, "Generating PDF...");
@@ -1081,11 +1174,20 @@ pub fn bind_ui_callbacks(
                 paper_size_override: None,
                 orientation_override: None,
                 scaling_override: None,
-                quality_override: None,
+                quality_override: Some(compression_to_preset(compression)),
             };
             let weak_done = weak.clone();
             state.borrow().worker.submit(move || {
                 let res = export_document_to_pdf(&doc, &opts, |_done, _total| {});
+                if res.is_ok() {
+                    // Clean up captured source images and temporary files after PDF is safely written.
+                    for orig in &exported_originals {
+                        if orig.starts_with(storage.originals_dir()) {
+                            let _ = std::fs::remove_file(orig);
+                        }
+                    }
+                    let _ = storage.cleanup_temp();
+                }
                 let updated_pdfs = if res.is_ok() {
                     storage
                         .list_saved_pdfs()
@@ -1113,6 +1215,25 @@ pub fn bind_ui_callbacks(
                         ui.set_is_busy(false);
                         match res {
                             Ok(info) => {
+                                // Clear captured pages & thumbnails in memory after export.
+                                UI_STATE.with(|cell| {
+                                    if let Some(state_rc) = cell.borrow().as_ref() {
+                                        let mut st = state_rc.borrow_mut();
+                                        st.document.pages.clear();
+                                        st.thumbnails.clear();
+                                        st.selected_pages_batch.clear();
+                                        st.active_page_idx = None;
+                                        st.crop_history = None;
+                                        st.retake_page_idx = None;
+                                        st.refresh_page_list(&ui);
+                                    }
+                                });
+                                ui.set_has_preview(false);
+                                ui.set_has_editor_original(false);
+                                ui.set_has_last_captured_thumb(false);
+                                ui.set_retake_page_label("".into());
+                                ui.set_estimated_pdf_size("0 B".into());
+
                                 let size_str = format_file_size(info.file_size_bytes);
                                 ui.set_last_export_size(size_str.clone().into());
                                 ui.set_last_export_path(
@@ -1140,7 +1261,7 @@ pub fn bind_ui_callbacks(
                                         .into(),
                                     );
                                 }
-                                show_toast(&ui, format!("Saved PDF ({size_str})"));
+                                show_toast(&ui, format!("Saved PDF ({size_str}) • captures cleared"));
                             }
                             Err(err) => {
                                 show_toast(&ui, format!("Export error: {err}"));
@@ -1165,14 +1286,19 @@ pub fn bind_ui_callbacks(
         ui.on_delete_pdf_clicked(move |path| {
             let mut st = state.borrow_mut();
             let p = PathBuf::from(path.as_str());
-            let msg = match st.storage.delete_pdf(&p) {
-                Ok(()) => {
-                    st.selected_pdfs_batch.remove(path.as_str());
-                    "PDF deleted".to_string()
-                }
-                Err(err) => format!("Delete failed: {err}"),
+            let deleted_ok = st.storage.delete_pdf(&p).is_ok();
+            let msg = if deleted_ok {
+                st.selected_pdfs_batch.remove(path.as_str());
+                "PDF deleted".to_string()
+            } else {
+                "Delete failed".to_string()
             };
             if let Some(ui) = weak.upgrade() {
+                // Clear Export screen's "PDF Ready" card if that file was deleted!
+                if deleted_ok && ui.get_last_export_path().as_str() == path.as_str() {
+                    ui.set_last_export_size("".into());
+                    ui.set_last_export_path("".into());
+                }
                 st.refresh_saved_pdfs(&ui);
                 st.refresh_storage_summary(&ui);
                 show_toast(&ui, msg);
@@ -1185,11 +1311,17 @@ pub fn bind_ui_callbacks(
         ui.on_rename_pdf_confirm(move |old_path, new_name| {
             let mut st = state.borrow_mut();
             let p = PathBuf::from(old_path.as_str());
-            let msg = match st.storage.rename_pdf(&p, new_name.as_str()) {
+            let rename_res = st.storage.rename_pdf(&p, new_name.as_str());
+            let msg = match &rename_res {
                 Ok(_) => "PDF renamed".to_string(),
                 Err(err) => format!("Rename failed: {err}"),
             };
             if let Some(ui) = weak.upgrade() {
+                if let Ok(new_path) = rename_res {
+                    if ui.get_last_export_path().as_str() == old_path.as_str() {
+                        ui.set_last_export_path(new_path.to_string_lossy().into_owned().into());
+                    }
+                }
                 st.refresh_saved_pdfs(&ui);
                 show_toast(&ui, msg);
             }
@@ -1244,13 +1376,21 @@ pub fn bind_ui_callbacks(
         ui.on_pdfs_delete_selected(move || {
             let mut st = state.borrow_mut();
             let paths: Vec<String> = st.selected_pdfs_batch.drain().collect();
-            let mut deleted = 0usize;
+            let mut deleted_paths: Vec<String> = Vec::new();
             for path in paths {
-                if st.storage.delete_pdf(&PathBuf::from(path)).is_ok() {
-                    deleted += 1;
+                if st.storage.delete_pdf(&PathBuf::from(&path)).is_ok() {
+                    deleted_paths.push(path);
                 }
             }
+            let deleted = deleted_paths.len();
             if let Some(ui) = weak.upgrade() {
+                if deleted_paths
+                    .iter()
+                    .any(|p| p.as_str() == ui.get_last_export_path().as_str())
+                {
+                    ui.set_last_export_size("".into());
+                    ui.set_last_export_path("".into());
+                }
                 st.refresh_saved_pdfs(&ui);
                 st.refresh_storage_summary(&ui);
                 show_toast(&ui, format!("Deleted {deleted} PDF(s)"));
@@ -1348,6 +1488,14 @@ fn index_to_filter(i: i32) -> FilterKind {
         3 => FilterKind::BlackAndWhite,
         4 => FilterKind::Whiteboard,
         _ => FilterKind::AutoColor,
+    }
+}
+
+fn compression_to_preset(level: i32) -> QualityPreset {
+    match level {
+        0 => QualityPreset::High,   // Low compression -> best clarity
+        2 => QualityPreset::Low,    // High compression -> smallest PDF
+        _ => QualityPreset::Medium, // Medium compression -> balanced
     }
 }
 

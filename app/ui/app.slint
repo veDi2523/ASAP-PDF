@@ -240,6 +240,10 @@ export component MainWindow inherits Window {
 
     // Export state
     in-out property <string> export-filename: "ASAP_Scan";
+    // 0=Low (best clarity), 1=Medium (balanced), 2=High (smallest PDF)
+    in-out property <int> export-compression: 1;
+    in-out property <string> estimated-pdf-size: "0 B";
+    in-out property <bool> estimating-pdf-size: false;
     in-out property <string> last-export-size: "";
     in-out property <string> last-export-path: "";
 
@@ -289,6 +293,8 @@ export component MainWindow inherits Window {
     callback pages-clear-selection();
     callback pages-delete-selected();
     callback export-pdf-clicked(string);
+    callback set-export-compression(int);
+    callback request-export-estimate();
     callback share-pdf-clicked(string);
     callback open-pdf-clicked(string);
     callback delete-pdf-clicked(string);
@@ -316,6 +322,9 @@ export component MainWindow inherits Window {
             }
             root.active-screen = screen;
             root.set-camera-active(screen == 1);
+            if (screen == 4) {
+                root.request-export-estimate();
+            }
         } else if (screen == 1) {
             root.set-camera-active(true);
         }
@@ -1322,7 +1331,7 @@ export component MainWindow inherits Window {
                 viewport-width: self.width;
 
                 export-content := VerticalLayout {
-                    width: parent.width; padding: 16px; spacing: 14px;
+                    width: parent.width; padding: 16px; spacing: 12px;
 
                     M3Card {
                         VerticalLayout {
@@ -1337,9 +1346,49 @@ export component MainWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                             }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Pages: " + root.page-count;
+                                    color: Theme.secondary-text; font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "Est. PDF: " + root.estimated-pdf-size;
+                                    color: Theme.primary; font-size: 13px; font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px; spacing: 10px;
+                            Text { text: "Compression"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                M3Chip {
+                                    label: "Low"; horizontal-stretch: 1;
+                                    active: root.export-compression == 0;
+                                    clicked => { root.set-export-compression(0); }
+                                }
+                                M3Chip {
+                                    label: "Medium"; horizontal-stretch: 1;
+                                    active: root.export-compression == 1;
+                                    clicked => { root.set-export-compression(1); }
+                                }
+                                M3Chip {
+                                    label: "High"; horizontal-stretch: 1;
+                                    active: root.export-compression == 2;
+                                    clicked => { root.set-export-compression(2); }
+                                }
+                            }
                             Text {
-                                text: "Total pages: " + root.page-count;
-                                color: Theme.secondary-text; font-size: 13px;
+                                text: root.export-compression == 0 ? "Low compression • Best clarity (2480px / Q92)" :
+                                      root.export-compression == 1 ? "Medium compression • Balanced (1754px / Q78)" :
+                                      "High compression • Smallest file (1240px / Q60)";
+                                color: Theme.secondary-text; font-size: 12px;
                             }
                         }
                     }
@@ -1473,7 +1522,7 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 16px; spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.7 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.8 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }
