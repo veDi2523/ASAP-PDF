@@ -18,10 +18,8 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
-    }
 
-    androidResources {
-        localeFilters += listOf("en")
+        resourceConfigurations += listOf("en")
     }
 
     signingConfigs {
