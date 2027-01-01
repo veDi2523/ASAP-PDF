@@ -4,7 +4,7 @@
 //! physical page dimensions, PDF metadata, and zero blank pages.
 
 use crate::error::{AsapError, Result};
-use crate::image_processing::{encode_jpeg_with_preset, load_image, QualityPreset};
+use crate::image_processing::{downscale_if_needed, encode_jpeg_bytes, load_image, QualityPreset};
 use crate::page_manager::{Document, DocumentPage, PageOrientation, PageScaling, PaperSize};
 use crate::process_page_image;
 use lopdf::content::{Content, Operation};
@@ -145,14 +145,25 @@ fn embed_page(
         cfg.quality = q;
     }
 
-    let jpeg_bytes = encode_jpeg_with_preset(&processed, cfg.quality)?;
-    let layout = cfg.resolve_layout(processed.width(), processed.height())?;
+    let max_edge = if options.quality_override.is_some() {
+        cfg.quality.max_long_edge()
+    } else {
+        cfg.effective_max_edge_px()
+    };
+    let jpeg_q = if options.quality_override.is_some() {
+        cfg.quality.jpeg_quality()
+    } else {
+        cfg.effective_jpeg_quality()
+    };
+    let export_img = downscale_if_needed(&processed, max_edge);
+    let jpeg_bytes = encode_jpeg_bytes(&export_img, jpeg_q)?;
+    let layout = cfg.resolve_layout(export_img.width(), export_img.height())?;
 
     let image_dict = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Image",
-        "Width" => processed.width() as i64,
-        "Height" => processed.height() as i64,
+        "Width" => export_img.width() as i64,
+        "Height" => export_img.height() as i64,
         "ColorSpace" => "DeviceRGB",
         "BitsPerComponent" => 8,
         "Filter" => "DCTDecode",

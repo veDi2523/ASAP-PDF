@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { M3Card, M3FilledButton, M3OutlinedButton, M3Chip, M3Switch, M3NavItem, M3Icon, M3ToolTab, M3Slider } from "components.slint";
+import { M3Card, M3FilledButton, M3OutlinedButton, M3Chip, M3Switch, M3Icon, M3DockSlot, M3ToolSlot, M3MorphNavIcon, M3MorphToolIcon, M3Slider } from "components.slint";
 export { Theme }
 
 export struct PageSummary {
@@ -8,6 +8,7 @@ export struct PageSummary {
     has-thumbnail: bool,
     thumbnail: image,
     selected: bool,
+    batch-checked: bool,
 }
 
 export struct PageRow {
@@ -20,6 +21,7 @@ export struct SavedPdfSummary {
     name: string,
     size-label: string,
     path: string,
+    checked: bool,
 }
 
 export struct AccentPresetItem {
@@ -30,20 +32,22 @@ export struct AccentPresetItem {
 
 component PageGridCard inherits M3Card {
     in property <PageSummary> page;
+    in property <bool> select-mode: false;
     callback open-edit(int);
+    callback toggle-check(int);
     callback move-prev(int);
     callback move-next(int);
     callback duplicate(int);
     callback delete(int);
 
-    border-width: root.page.selected ? 2px : 1px;
-    border-color: root.page.selected ? Theme.primary : Theme.outline.with-alpha(0.32);
+    border-width: (root.select-mode && root.page.batch-checked) || (!root.select-mode && root.page.selected) ? 2.5px : 1px;
+    border-color: (root.select-mode && root.page.batch-checked) || (!root.select-mode && root.page.selected) ?
+        Theme.primary : Theme.outline.with-alpha(0.32);
 
     VerticalLayout {
         padding: 8px;
         spacing: 6px;
 
-        // Thumbnail preview frame (3:4 portrait aspect ratio)
         thumb-box := Rectangle {
             height: 184px;
             border-radius: 10px;
@@ -51,7 +55,13 @@ component PageGridCard inherits M3Card {
             clip: true;
 
             TouchArea {
-                clicked => { root.open-edit(root.page.index); }
+                clicked => {
+                    if (root.select-mode) {
+                        root.toggle-check(root.page.index);
+                    } else {
+                        root.open-edit(root.page.index);
+                    }
+                }
             }
 
             if root.page.has-thumbnail: Image {
@@ -67,6 +77,26 @@ component PageGridCard inherits M3Card {
                 tint: Theme.secondary-text;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
+            }
+
+            // Selection checkmark badge (top-left) when in batch select mode
+            if root.select-mode: Rectangle {
+                x: 8px; y: 8px;
+                width: 26px; height: 26px; border-radius: 13px;
+                background: root.page.batch-checked ? Theme.primary : #000000.with-alpha(0.5);
+                border-width: 2px;
+                border-color: root.page.batch-checked ? Theme.on-primary : #FFFFFF.with-alpha(0.8);
+                animate background { duration: 200ms; easing: ease-out; }
+                M3Icon {
+                    name: "check";
+                    size: 15px;
+                    active: root.page.batch-checked;
+                    tint: Theme.on-primary;
+                    opacity: root.page.batch-checked ? 1.0 : 0.0;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    animate opacity { duration: 180ms; easing: ease-out; }
+                }
             }
 
             // Clean page number badge in bottom-right corner
@@ -95,32 +125,22 @@ component PageGridCard inherits M3Card {
             }
         }
 
-        // Compact icon-only action strip beneath thumbnail
-        HorizontalLayout {
+        if !root.select-mode: HorizontalLayout {
             spacing: 4px;
             M3OutlinedButton {
-                icon: "left";
-                height: 32px;
-                horizontal-stretch: 1;
+                icon: "left"; height: 32px; horizontal-stretch: 1;
                 clicked => { root.move-prev(root.page.index); }
             }
             M3OutlinedButton {
-                icon: "right";
-                height: 32px;
-                horizontal-stretch: 1;
+                icon: "right"; height: 32px; horizontal-stretch: 1;
                 clicked => { root.move-next(root.page.index); }
             }
             M3OutlinedButton {
-                icon: "copy";
-                height: 32px;
-                horizontal-stretch: 1;
+                icon: "copy"; height: 32px; horizontal-stretch: 1;
                 clicked => { root.duplicate(root.page.index); }
             }
             M3OutlinedButton {
-                icon: "delete";
-                destructive: true;
-                height: 32px;
-                horizontal-stretch: 1;
+                icon: "delete"; destructive: true; height: 32px; horizontal-stretch: 1;
                 clicked => { root.delete(root.page.index); }
             }
         }
@@ -167,15 +187,19 @@ export component MainWindow inherits Window {
     in-out property <float> bl-x: 0.1;
     in-out property <float> bl-y: 0.9;
 
-    // Editor state
-    // editor-tab: 0=Crop, 1=Filter, 2=Adjust, 3=Rotate, 4=Layout
+    // Editor state (0=Crop, 1=Filter, 2=Adjust, 3=Rotate, 4=Layout)
     in-out property <int> editor-tab: 1;
     in-out property <image> editor-original-image;
     in-out property <bool> has-editor-original: false;
     in-out property <float> editor-original-aspect: 0.75;
     in-out property <float> editor-paper-aspect: 0.707;
+    in-out property <float> editor-paper-scale: 0.90;
     in-out property <bool> editor-has-paper-frame: true;
-    in-out property <string> editor-layout-label: "A4 • Auto • High";
+    in-out property <bool> editor-fill-mode: false;
+    in-out property <string> editor-layout-label: "A4 (210×297 mm) • Fit";
+    in-out property <float> editor-resolution-px: 2480.0;
+    in-out property <float> editor-jpeg-quality: 92.0;
+    in-out property <string> editor-est-size: "";
     in-out property <float> crop-tl-x: 0.05;
     in-out property <float> crop-tl-y: 0.05;
     in-out property <float> crop-tr-x: 0.95;
@@ -185,9 +209,9 @@ export component MainWindow inherits Window {
     in-out property <float> crop-bl-x: 0.05;
     in-out property <float> crop-bl-y: 0.95;
     in-out property <int> selected-filter: 1; // 0=Orig, 1=Auto, 2=Gray, 3=B&W, 4=Whiteboard
-    in-out property <int> selected-quality: 2; // 0=Low, 1=Medium, 2=High
-    in-out property <int> selected-paper: 2; // 0=Orig, 1=A3, 2=A4, 3=A5, 4=Letter, 5=Legal, 6=Custom
+    in-out property <int> selected-paper: 2; // 0=Orig, 1=A3, 2=A4, 3=A5, 4=Letter, 5=Legal
     in-out property <int> selected-orientation: 2; // 0=Portrait, 1=Landscape, 2=Auto
+    in-out property <int> selected-scaling: 0; // 0=Fit, 1=Fill
     in-out property <float> brightness: 0.0;
     in-out property <float> contrast: 1.0;
     in-out property <float> sharpness: 0.15;
@@ -195,6 +219,15 @@ export component MainWindow inherits Window {
     in-out property <float> fine-rotation: 0.0;
     in-out property <bool> can-undo-crop: false;
     in-out property <bool> can-redo-crop: false;
+
+    // Batch select & PDF rename state
+    in-out property <bool> pages-select-mode: false;
+    in-out property <int> pages-selected-count: 0;
+    in-out property <bool> pdfs-select-mode: false;
+    in-out property <int> pdfs-selected-count: 0;
+    in-out property <bool> rename-modal-open: false;
+    in-out property <string> rename-target-path: "";
+    in-out property <string> rename-input-text: "";
 
     // Export state
     in-out property <string> export-filename: "ASAP_Scan";
@@ -219,9 +252,10 @@ export component MainWindow inherits Window {
     callback toggle-auto-capture(bool);
     callback toggle-auto-crop(bool);
     callback select-filter(int);
-    callback select-quality(int);
     callback select-paper(int);
     callback select-orientation(int);
+    callback select-scaling(int);
+    callback resolution-changed(float, float);
     callback rotate-90-clicked();
     callback auto-deskew-clicked();
     callback reset-rotation-clicked();
@@ -239,9 +273,19 @@ export component MainWindow inherits Window {
     callback page-duplicate(int);
     callback page-move-up(int);
     callback page-move-down(int);
+    callback pages-toggle-check(int);
+    callback pages-select-all();
+    callback pages-clear-selection();
+    callback pages-delete-selected();
     callback export-pdf-clicked(string);
     callback share-pdf-clicked(string);
     callback open-pdf-clicked(string);
+    callback delete-pdf-clicked(string);
+    callback rename-pdf-confirm(string, string);
+    callback pdfs-toggle-check(string);
+    callback pdfs-select-all();
+    callback pdfs-clear-selection();
+    callback pdfs-delete-selected();
     callback set-theme-mode(int);
     callback set-accent-hex(string);
     callback reset-accent-clicked();
@@ -267,12 +311,12 @@ export component MainWindow inherits Window {
     }
 
     VerticalLayout {
-        // Top App Bar (safe-area aware, perfectly vertically aligned)
+        // Top App Bar (safe-area aware, morphing header icon!)
         Rectangle {
             height: 52px + root.top-inset * 1px;
             vertical-stretch: 0;
             background: Theme.surface;
-            animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: 240ms; easing: ease-out; }
 
             HorizontalLayout {
                 padding-top: root.top-inset * 1px;
@@ -285,14 +329,9 @@ export component MainWindow inherits Window {
                     alignment: start;
                     VerticalLayout {
                         alignment: center;
-                        M3Icon {
-                            name: root.active-screen == 0 ? "pdf" :
-                                  root.active-screen == 1 ? "scan" :
-                                  root.active-screen == 2 ? "edit" :
-                                  root.active-screen == 3 ? "pages" :
-                                  root.active-screen == 4 ? "export" : "settings";
+                        M3MorphNavIcon {
+                            active-index: root.active-screen;
                             size: 22px;
-                            active: true;
                             tint: Theme.primary;
                         }
                     }
@@ -309,7 +348,6 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Page count badge properly vertically centered below status bar
                 if root.page-count > 0: VerticalLayout {
                     alignment: center;
                     Rectangle {
@@ -317,14 +355,12 @@ export component MainWindow inherits Window {
                         border-radius: 14px;
                         background: Theme.primary-container;
                         HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
+                            padding-left: 12px; padding-right: 12px;
                             alignment: center;
                             Text {
                                 text: root.page-count + (root.page-count == 1 ? " page" : " pages");
                                 color: Theme.on-primary-container;
-                                font-size: 12px;
-                                font-weight: 700;
+                                font-size: 12px; font-weight: 700;
                                 vertical-alignment: center;
                             }
                         }
@@ -333,14 +369,12 @@ export component MainWindow inherits Window {
             }
 
             Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: 100%;
+                y: parent.height - 1px; height: 1px; width: 100%;
                 background: Theme.outline.with-alpha(0.25);
             }
         }
 
-        // Main content area
+        // Main content host
         content-host := Rectangle {
             vertical-stretch: 1;
             background: Theme.background;
@@ -348,15 +382,14 @@ export component MainWindow inherits Window {
 
             // === SCREEN 0: HOME ===
             if root.active-screen == 0: Flickable {
-                width: 100%;
-                height: 100%;
+                width: 100%; height: 100%;
                 viewport-height: home-content.preferred-height;
                 viewport-width: self.width;
 
                 home-content := VerticalLayout {
                     width: parent.width;
                     padding: 16px;
-                    spacing: 14px;
+                    spacing: 12px;
 
                     M3Card {
                         VerticalLayout {
@@ -364,101 +397,162 @@ export component MainWindow inherits Window {
                             spacing: 12px;
                             Text {
                                 text: "Offline Document Scanner";
-                                color: Theme.on-surface;
-                                font-size: 17px;
-                                font-weight: 700;
+                                color: Theme.on-surface; font-size: 17px; font-weight: 700;
                             }
                             Text {
                                 text: "Scan, detect edges, straighten, enhance, and export crisp multi-page PDFs completely on-device.";
-                                color: Theme.secondary-text;
-                                font-size: 13px;
-                                wrap: word-wrap;
+                                color: Theme.secondary-text; font-size: 13px; wrap: word-wrap;
                             }
                             HorizontalLayout {
                                 spacing: 10px;
                                 M3FilledButton {
-                                    text: "New Scan";
-                                    icon: "camera";
-                                    horizontal-stretch: 1;
+                                    text: "New Scan"; icon: "camera"; horizontal-stretch: 1;
                                     clicked => { root.navigate-to(1); }
                                 }
                                 M3OutlinedButton {
-                                    text: "Gallery";
-                                    icon: "gallery";
-                                    height: 46px;
-                                    horizontal-stretch: 1;
+                                    text: "Gallery"; icon: "gallery"; height: 44px; horizontal-stretch: 1;
                                     clicked => { root.import-gallery-clicked(); }
                                 }
                             }
                         }
                     }
 
-                    Text {
-                        text: "Saved PDFs";
-                        color: Theme.on-background;
-                        font-size: 15px;
-                        font-weight: 700;
+                    // Saved PDFs header + Batch Select toggle
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Saved PDFs";
+                            color: Theme.on-background; font-size: 15px; font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        if root.saved-pdfs.length > 0: M3OutlinedButton {
+                            text: root.pdfs-select-mode ? "Done" : "Select";
+                            icon: root.pdfs-select-mode ? "check" : "select";
+                            selected: root.pdfs-select-mode;
+                            height: 32px;
+                            clicked => {
+                                root.pdfs-select-mode = !root.pdfs-select-mode;
+                                if (!root.pdfs-select-mode) { root.pdfs-clear-selection(); }
+                            }
+                        }
+                    }
+
+                    // Batch Action Bar for Saved PDFs
+                    if root.pdfs-select-mode && root.saved-pdfs.length > 0: M3Card {
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            M3OutlinedButton {
+                                text: "All"; icon: "select"; height: 34px; horizontal-stretch: 1;
+                                clicked => { root.pdfs-select-all(); }
+                            }
+                            Text {
+                                text: root.pdfs-selected-count + " sel";
+                                color: Theme.on-surface; font-size: 12px; font-weight: 700;
+                                vertical-alignment: center; horizontal-alignment: center;
+                                min-width: 48px;
+                            }
+                            M3OutlinedButton {
+                                text: "Delete"; icon: "delete"; destructive: true; height: 34px; horizontal-stretch: 1;
+                                clicked => {
+                                    if (root.pdfs-selected-count > 0) {
+                                        root.pdfs-delete-selected();
+                                        root.pdfs-select-mode = false;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if root.saved-pdfs.length == 0: M3Card {
                         VerticalLayout {
                             padding: 24px;
                             spacing: 10px;
-                            alignment: center;
                             HorizontalLayout {
                                 alignment: center;
                                 M3Icon { name: "pdf"; size: 32px; tint: Theme.secondary-text; }
                             }
                             Text {
                                 text: "No saved PDFs yet.\nTap New Scan or Gallery to create your first PDF.";
-                                color: Theme.secondary-text;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                                horizontal-alignment: center;
+                                color: Theme.secondary-text; font-size: 13px;
+                                wrap: word-wrap; horizontal-alignment: center;
                             }
                         }
                     }
 
                     for doc in root.saved-pdfs: M3Card {
+                        border-width: root.pdfs-select-mode && doc.checked ? 2px : 1px;
+                        border-color: root.pdfs-select-mode && doc.checked ? Theme.primary : Theme.outline.with-alpha(0.32);
+
                         VerticalLayout {
-                            padding: 14px;
+                            padding: 12px;
                             spacing: 10px;
                             HorizontalLayout {
                                 spacing: 10px;
-                                VerticalLayout {
+                                if root.pdfs-select-mode: VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 24px; height: 24px; border-radius: 12px;
+                                        background: doc.checked ? Theme.primary : transparent;
+                                        border-width: 2px;
+                                        border-color: doc.checked ? Theme.primary : Theme.outline;
+                                        TouchArea { clicked => { root.pdfs-toggle-check(doc.path); } }
+                                        M3Icon {
+                                            name: "check"; size: 14px; active: doc.checked; tint: Theme.on-primary;
+                                            opacity: doc.checked ? 1.0 : 0.0;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                }
+                                if !root.pdfs-select-mode: VerticalLayout {
                                     alignment: center;
                                     M3Icon { name: "pdf"; size: 24px; tint: Theme.primary; }
                                 }
                                 VerticalLayout {
                                     horizontal-stretch: 1;
                                     spacing: 2px;
+                                    TouchArea {
+                                        clicked => {
+                                            if (root.pdfs-select-mode) {
+                                                root.pdfs-toggle-check(doc.path);
+                                            } else {
+                                                root.open-pdf-clicked(doc.path);
+                                            }
+                                        }
+                                    }
                                     Text {
                                         text: doc.name;
-                                        color: Theme.on-surface;
-                                        font-size: 14px;
-                                        font-weight: 600;
+                                        color: Theme.on-surface; font-size: 14px; font-weight: 600;
                                         overflow: elide;
                                     }
                                     Text {
                                         text: doc.size-label;
-                                        color: Theme.secondary-text;
-                                        font-size: 12px;
+                                        color: Theme.secondary-text; font-size: 12px;
                                     }
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
+                            if !root.pdfs-select-mode: HorizontalLayout {
+                                spacing: 6px;
                                 M3OutlinedButton {
-                                    text: "Open";
-                                    icon: "pdf";
-                                    horizontal-stretch: 1;
+                                    text: "Open"; icon: "pdf"; height: 34px; horizontal-stretch: 2;
                                     clicked => { root.open-pdf-clicked(doc.path); }
                                 }
                                 M3OutlinedButton {
-                                    text: "Share";
-                                    icon: "share";
-                                    horizontal-stretch: 1;
+                                    icon: "share"; height: 34px; horizontal-stretch: 1;
                                     clicked => { root.share-pdf-clicked(doc.path); }
+                                }
+                                M3OutlinedButton {
+                                    icon: "edit"; height: 34px; horizontal-stretch: 1;
+                                    clicked => {
+                                        root.rename-target-path = doc.path;
+                                        root.rename-input-text = doc.name;
+                                        root.rename-modal-open = true;
+                                    }
+                                }
+                                M3OutlinedButton {
+                                    icon: "delete"; destructive: true; height: 34px; horizontal-stretch: 1;
+                                    clicked => { root.delete-pdf-clicked(doc.path); }
                                 }
                             }
                         }
@@ -481,259 +575,192 @@ export component MainWindow inherits Window {
                     property <length> img-h: min(self.height, self.width / max(root.camera-aspect, 0.25));
 
                     if root.has-camera-preview: Rectangle {
-                        width: viewfinder.img-w;
-                        height: viewfinder.img-h;
+                        width: viewfinder.img-w; height: viewfinder.img-h;
                         x: (viewfinder.width - self.width) / 2;
                         y: (viewfinder.height - self.height) / 2;
 
                         Image {
-                            width: 100%;
-                            height: 100%;
-                            source: root.camera-preview-image;
-                            image-fit: fill;
+                            width: 100%; height: 100%;
+                            source: root.camera-preview-image; image-fit: fill;
                         }
 
                         if root.auto-crop && root.det-confidence > 0.15: Path {
-                            width: 100%;
-                            height: 100%;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 1;
-                            viewbox-height: 1;
+                            width: 100%; height: 100%;
+                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 1; viewbox-height: 1;
                             fit: fill;
                             fill: Theme.primary.with-alpha(0.16);
-                            stroke: Theme.primary;
-                            stroke-width: 3px;
-
+                            stroke: Theme.primary; stroke-width: 3px;
                             MoveTo { x: root.tl-x; y: root.tl-y; }
                             LineTo { x: root.tr-x; y: root.tr-y; }
                             LineTo { x: root.br-x; y: root.br-y; }
                             LineTo { x: root.bl-x; y: root.bl-y; }
                             Close {}
                         }
-
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
-                            x: root.tl-x * parent.width - 8px;
-                            y: root.tl-y * parent.height - 8px;
+                            x: root.tl-x * parent.width - 8px; y: root.tl-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
                             background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
-                            x: root.tr-x * parent.width - 8px;
-                            y: root.tr-y * parent.height - 8px;
+                            x: root.tr-x * parent.width - 8px; y: root.tr-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
                             background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
-                            x: root.br-x * parent.width - 8px;
-                            y: root.br-y * parent.height - 8px;
+                            x: root.br-x * parent.width - 8px; y: root.br-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
                             background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                         if root.auto-crop && root.det-confidence > 0.15: Rectangle {
-                            x: root.bl-x * parent.width - 8px;
-                            y: root.bl-y * parent.height - 8px;
+                            x: root.bl-x * parent.width - 8px; y: root.bl-y * parent.height - 8px;
                             width: 16px; height: 16px; border-radius: 8px;
                             background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
                         }
                     }
 
                     if root.has-camera-preview && root.auto-crop: Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: 12px;
-                        height: 28px;
-                        border-radius: 14px;
-                        background: #000000.with-alpha(0.6);
+                        x: (parent.width - self.width) / 2; y: 12px; height: 28px;
+                        border-radius: 14px; background: #000000.with-alpha(0.6);
                         HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            spacing: 6px;
+                            padding-left: 12px; padding-right: 12px; spacing: 6px;
                             if root.det-confidence > 0.15: VerticalLayout {
                                 alignment: center;
-                                M3Icon { name: "check"; size: 14px; tint: #60A5FA; }
+                                M3Icon { name: "check"; size: 14px; active: true; tint: #60A5FA; }
                             }
                             Text {
                                 text: root.det-confidence > 0.15 ?
                                     (root.auto-capture && root.det-confidence >= 0.72 ? "Hold steady — capturing..." : "Document detected") :
                                     "Align document inside frame";
-                                color: #FFFFFF;
-                                font-size: 12px;
-                                font-weight: 600;
+                                color: #FFFFFF; font-size: 12px; font-weight: 600;
                                 vertical-alignment: center;
                             }
                         }
                     }
 
                     if !root.has-camera-preview: VerticalLayout {
-                        alignment: center;
-                        spacing: 10px;
+                        alignment: center; spacing: 10px;
                         HorizontalLayout {
                             alignment: center;
                             M3Icon { name: "camera"; size: 40px; tint: #94A3B8; }
                         }
                         Text {
-                            text: root.camera-status;
-                            color: #FFFFFF;
-                            font-size: 15px;
-                            font-weight: 600;
+                            text: root.camera-status; color: #FFFFFF; font-size: 15px; font-weight: 600;
                             horizontal-alignment: center;
                         }
                         Text {
                             text: "Tap shutter to capture or Gallery to import";
-                            color: #94A3B8;
-                            font-size: 12px;
-                            horizontal-alignment: center;
+                            color: #94A3B8; font-size: 12px; horizontal-alignment: center;
                         }
                     }
                 }
 
                 HorizontalLayout {
-                    vertical-stretch: 0;
-                    spacing: 8px;
+                    vertical-stretch: 0; spacing: 8px;
                     M3Chip {
-                        label: root.flash-on ? "Flash On" : "Flash";
-                        icon: "flash";
-                        active: root.flash-on;
-                        horizontal-stretch: 1;
+                        label: root.flash-on ? "Flash On" : "Flash"; icon: "flash";
+                        active: root.flash-on; horizontal-stretch: 1;
                         clicked => { root.toggle-flash-clicked(); }
                     }
                     M3Chip {
-                        label: root.using-front-camera ? "Front" : "Rear";
-                        icon: "switch";
-                        active: false;
-                        horizontal-stretch: 1;
+                        label: root.using-front-camera ? "Front" : "Rear"; icon: "switch";
+                        active: false; horizontal-stretch: 1;
                         clicked => { root.switch-camera-clicked(); }
                     }
                     M3Chip {
-                        label: "Crop";
-                        icon: "scan";
-                        active: root.auto-crop;
-                        horizontal-stretch: 1;
+                        label: "Crop"; icon: "scan";
+                        active: root.auto-crop; horizontal-stretch: 1;
                         clicked => { root.toggle-auto-crop(!root.auto-crop); }
                     }
                     M3Chip {
-                        label: "Auto";
-                        icon: "camera";
-                        active: root.auto-capture;
-                        horizontal-stretch: 1;
+                        label: "Auto"; icon: "camera";
+                        active: root.auto-capture; horizontal-stretch: 1;
                         clicked => { root.toggle-auto-capture(!root.auto-capture); }
                     }
                 }
 
                 HorizontalLayout {
-                    vertical-stretch: 0;
-                    spacing: 12px;
-                    padding-top: 2px;
-                    padding-bottom: 2px;
-                    alignment: space-between;
-
+                    vertical-stretch: 0; spacing: 12px; padding-top: 2px; padding-bottom: 2px;
                     VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
+                        alignment: center; horizontal-stretch: 1;
                         M3OutlinedButton {
-                            text: "Gallery";
-                            icon: "gallery";
-                            height: 44px;
+                            text: "Gallery"; icon: "gallery"; height: 44px;
                             clicked => { root.import-gallery-clicked(); }
                         }
                     }
-
                     shutter-btn := Rectangle {
-                        width: 68px;
-                        height: 68px;
-                        border-radius: shutter-touch.pressed ? 24px : 34px;
-                        background: shutter-touch.pressed ? Theme.primary.darker(0.15) : Theme.primary;
-                        border-width: 4px;
-                        border-color: Theme.primary-container;
-                        animate border-radius {
-                            duration: 220ms;
-                            easing: cubic-bezier(0.34, 1.56, 0.64, 1.0);
-                        }
-                        animate background { duration: 160ms; easing: ease-out; }
-                        shutter-touch := TouchArea {
-                            clicked => { root.capture-clicked(); }
-                        }
+                        width: 68px; height: 68px;
+                        border-radius: shutter-touch.pressed ? 20px : 34px;
+                        background: shutter-touch.pressed ? Theme.primary.darker(0.16) : Theme.primary;
+                        border-width: 4px; border-color: Theme.primary-container;
+                        animate border-radius { duration: 300ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
+                        animate background { duration: 180ms; easing: ease-out; }
+                        shutter-touch := TouchArea { clicked => { root.capture-clicked(); } }
                         M3Icon {
-                            name: "camera";
-                            size: 26px;
-                            pressed: shutter-touch.pressed;
+                            name: "camera"; size: 26px; pressed: shutter-touch.pressed;
                             tint: Theme.on-primary;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
+                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                         }
                     }
-
                     VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
+                        alignment: center; horizontal-stretch: 1;
                         M3OutlinedButton {
-                            text: "Done (" + root.page-count + ")";
-                            icon: "check";
-                            height: 44px;
+                            text: "Done (" + root.page-count + ")"; icon: "check"; height: 44px;
                             clicked => { root.navigate-to(3); }
                         }
                     }
                 }
             }
 
-            // === SCREEN 2: EDITOR (Big preview + zero gap + subfolder drawer + icon rail) ===
+            // === SCREEN 2: EDITOR (Big preview + zero gap + traveling morph tool rail!) ===
             if root.active-screen == 2: VerticalLayout {
-                width: 100%;
-                height: 100%;
-                spacing: 0px;
+                width: 100%; height: 100%; spacing: 0px;
 
-                // Large flexible preview stage filling ALL available space
                 editor-stage := Rectangle {
                     vertical-stretch: 1;
                     background: Theme.is-dark ? #0B0D12 : Theme.surface-variant;
                     clip: true;
 
-                    // Empty state
                     if !root.has-preview && !root.has-editor-original: VerticalLayout {
-                        alignment: center;
-                        spacing: 10px;
+                        alignment: center; spacing: 10px;
                         HorizontalLayout {
                             alignment: center;
                             M3Icon { name: "edit"; size: 36px; tint: Theme.secondary-text; }
                         }
                         Text {
                             text: "No page loaded — scan or import a page first.";
-                            color: Theme.secondary-text;
-                            font-size: 13px;
-                            horizontal-alignment: center;
+                            color: Theme.secondary-text; font-size: 13px; horizontal-alignment: center;
                         }
                     }
 
-                    // Processed preview inside live paper-size & orientation sheet frame
+                    // Live paper sheet preview (distinct visual scale per paper size + Fit/Fill!)
                     if root.editor-tab != 0 && root.has-preview: paper-sheet := Rectangle {
-                        property <length> max-w: editor-stage.width - 28px;
-                        property <length> max-h: editor-stage.height - 28px;
+                        property <length> max-w: (editor-stage.width - 28px) * root.editor-paper-scale;
+                        property <length> max-h: (editor-stage.height - 46px) * root.editor-paper-scale;
                         property <length> target-w: min(self.max-w, self.max-h * max(root.editor-paper-aspect, 0.25));
                         property <length> target-h: min(self.max-h, self.max-w / max(root.editor-paper-aspect, 0.25));
-                        width: root.editor-has-paper-frame ? self.target-w : self.max-w;
-                        height: root.editor-has-paper-frame ? self.target-h : self.max-h;
+                        width: root.editor-has-paper-frame ? self.target-w : (editor-stage.width - 24px);
+                        height: root.editor-has-paper-frame ? self.target-h : (editor-stage.height - 42px);
                         x: (editor-stage.width - self.width) / 2;
-                        y: (editor-stage.height - self.height) / 2;
+                        y: (editor-stage.height - self.height) / 2 + 10px;
                         background: root.editor-has-paper-frame ? #FFFFFF : transparent;
                         border-radius: root.editor-has-paper-frame ? 6px : 0px;
-                        border-width: root.editor-has-paper-frame ? 1px : 0px;
-                        border-color: #000000.with-alpha(0.18);
+                        border-width: root.editor-has-paper-frame ? 1.5px : 0px;
+                        border-color: Theme.primary.with-alpha(0.35);
                         clip: true;
 
                         animate width, height {
-                            duration: 280ms;
-                            easing: cubic-bezier(0.34, 1.56, 0.64, 1.0);
+                            duration: 380ms;
+                            easing: cubic-bezier(0.32, 1.95, 0.52, 1.0);
                         }
 
                         Image {
-                            width: 100%;
-                            height: 100%;
+                            width: 100%; height: 100%;
                             source: root.preview-image;
-                            image-fit: contain;
+                            image-fit: root.editor-fill-mode ? cover : contain;
                         }
                     }
 
-                    // Interactive manual perspective crop overlay (Crop tab)
+                    // Interactive manual perspective crop overlay
                     if root.editor-tab == 0 && root.has-editor-original: crop-box := Rectangle {
                         property <length> max-w: editor-stage.width - 56px;
                         property <length> max-h: editor-stage.height - 72px;
@@ -743,24 +770,16 @@ export component MainWindow inherits Window {
                         y: (editor-stage.height - self.height) / 2 + 12px;
 
                         Image {
-                            width: 100%;
-                            height: 100%;
-                            source: root.editor-original-image;
-                            image-fit: fill;
+                            width: 100%; height: 100%;
+                            source: root.editor-original-image; image-fit: fill;
                         }
 
                         Path {
-                            width: 100%;
-                            height: 100%;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 1;
-                            viewbox-height: 1;
+                            width: 100%; height: 100%;
+                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 1; viewbox-height: 1;
                             fit: fill;
                             fill: Theme.primary.with-alpha(0.18);
-                            stroke: Theme.primary;
-                            stroke-width: 2.5px;
-
+                            stroke: Theme.primary; stroke-width: 2.5px;
                             MoveTo { x: root.crop-tl-x; y: root.crop-tl-y; }
                             LineTo { x: root.crop-tr-x; y: root.crop-tr-y; }
                             LineTo { x: root.crop-br-x; y: root.crop-br-y; }
@@ -768,24 +787,20 @@ export component MainWindow inherits Window {
                             Close {}
                         }
 
-                        // Top-Left draggable corner
                         Rectangle {
-                            x: root.crop-tl-x * crop-box.width - 24px;
-                            y: root.crop-tl-y * crop-box.height - 24px;
+                            x: root.crop-tl-x * crop-box.width - 24px; y: root.crop-tl-y * crop-box.height - 24px;
                             width: 48px; height: 48px; background: transparent;
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: tl-ta.pressed ? 38px : 22px; height: tl-ta.pressed ? 38px : 22px;
-                                border-radius: self.width / 2;
-                                background: Theme.primary.with-alpha(tl-ta.pressed ? 0.28 : 0.0);
-                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: tl-ta.pressed ? 42px : 22px; height: tl-ta.pressed ? 42px : 22px;
+                                border-radius: self.width / 2; background: Theme.primary.with-alpha(tl-ta.pressed ? 0.30 : 0.0);
+                                animate width, height, background { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: tl-ta.pressed ? 26px : 22px; height: tl-ta.pressed ? 26px : 22px;
-                                border-radius: self.width / 2;
-                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
-                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: tl-ta.pressed ? 28px : 22px; height: tl-ta.pressed ? 28px : 22px;
+                                border-radius: self.width / 2; background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             tl-ta := TouchArea {
                                 moved => {
@@ -795,24 +810,20 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Top-Right draggable corner
                         Rectangle {
-                            x: root.crop-tr-x * crop-box.width - 24px;
-                            y: root.crop-tr-y * crop-box.height - 24px;
+                            x: root.crop-tr-x * crop-box.width - 24px; y: root.crop-tr-y * crop-box.height - 24px;
                             width: 48px; height: 48px; background: transparent;
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: tr-ta.pressed ? 38px : 22px; height: tr-ta.pressed ? 38px : 22px;
-                                border-radius: self.width / 2;
-                                background: Theme.primary.with-alpha(tr-ta.pressed ? 0.28 : 0.0);
-                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: tr-ta.pressed ? 42px : 22px; height: tr-ta.pressed ? 42px : 22px;
+                                border-radius: self.width / 2; background: Theme.primary.with-alpha(tr-ta.pressed ? 0.30 : 0.0);
+                                animate width, height, background { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: tr-ta.pressed ? 26px : 22px; height: tr-ta.pressed ? 26px : 22px;
-                                border-radius: self.width / 2;
-                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
-                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: tr-ta.pressed ? 28px : 22px; height: tr-ta.pressed ? 28px : 22px;
+                                border-radius: self.width / 2; background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             tr-ta := TouchArea {
                                 moved => {
@@ -822,24 +833,20 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Bottom-Right draggable corner
                         Rectangle {
-                            x: root.crop-br-x * crop-box.width - 24px;
-                            y: root.crop-br-y * crop-box.height - 24px;
+                            x: root.crop-br-x * crop-box.width - 24px; y: root.crop-br-y * crop-box.height - 24px;
                             width: 48px; height: 48px; background: transparent;
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: br-ta.pressed ? 38px : 22px; height: br-ta.pressed ? 38px : 22px;
-                                border-radius: self.width / 2;
-                                background: Theme.primary.with-alpha(br-ta.pressed ? 0.28 : 0.0);
-                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: br-ta.pressed ? 42px : 22px; height: br-ta.pressed ? 42px : 22px;
+                                border-radius: self.width / 2; background: Theme.primary.with-alpha(br-ta.pressed ? 0.30 : 0.0);
+                                animate width, height, background { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: br-ta.pressed ? 26px : 22px; height: br-ta.pressed ? 26px : 22px;
-                                border-radius: self.width / 2;
-                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
-                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: br-ta.pressed ? 28px : 22px; height: br-ta.pressed ? 28px : 22px;
+                                border-radius: self.width / 2; background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             br-ta := TouchArea {
                                 moved => {
@@ -849,24 +856,20 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Bottom-Left draggable corner
                         Rectangle {
-                            x: root.crop-bl-x * crop-box.width - 24px;
-                            y: root.crop-bl-y * crop-box.height - 24px;
+                            x: root.crop-bl-x * crop-box.width - 24px; y: root.crop-bl-y * crop-box.height - 24px;
                             width: 48px; height: 48px; background: transparent;
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: bl-ta.pressed ? 38px : 22px; height: bl-ta.pressed ? 38px : 22px;
-                                border-radius: self.width / 2;
-                                background: Theme.primary.with-alpha(bl-ta.pressed ? 0.28 : 0.0);
-                                animate width, height, background { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: bl-ta.pressed ? 42px : 22px; height: bl-ta.pressed ? 42px : 22px;
+                                border-radius: self.width / 2; background: Theme.primary.with-alpha(bl-ta.pressed ? 0.30 : 0.0);
+                                animate width, height, background { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             Rectangle {
                                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                                width: bl-ta.pressed ? 26px : 22px; height: bl-ta.pressed ? 26px : 22px;
-                                border-radius: self.width / 2;
-                                background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
-                                animate width, height { duration: 180ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                width: bl-ta.pressed ? 28px : 22px; height: bl-ta.pressed ? 28px : 22px;
+                                border-radius: self.width / 2; background: #FFFFFF; border-width: 3px; border-color: Theme.primary;
+                                animate width, height { duration: 260ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                             }
                             bl-ta := TouchArea {
                                 moved => {
@@ -877,50 +880,35 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Clean centered mode badge (never overlaps crop handles!)
+                    // Clean centered mode badge
                     if root.has-preview: Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: 8px;
-                        height: 24px;
-                        border-radius: 12px;
-                        background: #000000.with-alpha(0.58);
+                        x: (parent.width - self.width) / 2; y: 8px; height: 24px;
+                        border-radius: 12px; background: #000000.with-alpha(0.62);
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
+                            padding-left: 10px; padding-right: 10px;
                             Text {
                                 text: root.editor-tab == 0 ? "Drag corners to crop" :
                                       root.editor-tab == 4 ? root.editor-layout-label :
                                       root.current-page-label;
-                                color: #FFFFFF;
-                                font-size: 11px;
-                                font-weight: 600;
+                                color: #FFFFFF; font-size: 11px; font-weight: 600;
                                 vertical-alignment: center;
                             }
                         }
                     }
                 }
 
-                // Compact Subfolder Drawer (strictly vertical-stretch: 0 so ZERO dead gap!)
+                // Compact Subfolder Drawer (strictly vertical-stretch: 0!)
                 Rectangle {
                     vertical-stretch: 0;
                     background: Theme.card;
-                    animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-
                     Rectangle {
-                        y: 0px;
-                        height: 1px;
-                        width: 100%;
+                        y: 0px; height: 1px; width: 100%;
                         background: Theme.outline.with-alpha(0.3);
                     }
 
-                    // SUBFOLDER 0: CROP & PERSPECTIVE
+                    // 0: CROP & PERSPECTIVE
                     if root.editor-tab == 0: VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 8px;
-
+                        padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px; spacing: 8px;
                         HorizontalLayout {
                             spacing: 6px;
                             M3OutlinedButton { text: "Auto"; icon: "auto"; horizontal-stretch: 1; clicked => { root.auto-detect-crop-clicked(); } }
@@ -929,27 +917,17 @@ export component MainWindow inherits Window {
                             M3OutlinedButton { text: "Reset"; icon: "reset"; horizontal-stretch: 1; clicked => { root.reset-crop-clicked(); } }
                         }
                         M3FilledButton {
-                            text: "Apply Perspective Crop";
-                            icon: "check";
-                            height: 40px;
+                            text: "Apply Perspective Crop"; icon: "check"; height: 40px;
                             clicked => {
-                                root.apply-crop-clicked(
-                                    root.crop-tl-x, root.crop-tl-y,
-                                    root.crop-tr-x, root.crop-tr-y,
-                                    root.crop-br-x, root.crop-br-y,
-                                    root.crop-bl-x, root.crop-bl-y
-                                );
+                                root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
                                 root.editor-tab = 1;
                             }
                         }
                     }
 
-                    // SUBFOLDER 1: FILTERS
+                    // 1: FILTERS
                     if root.editor-tab == 1: VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
+                        padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px;
                         HorizontalLayout {
                             spacing: 6px;
                             M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-filter == 0; clicked => { root.select-filter(0); } }
@@ -960,60 +938,41 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // SUBFOLDER 2: MANUAL ADJUSTMENTS
+                    // 2: MANUAL ADJUSTMENTS
                     if root.editor-tab == 2: VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 8px;
-                        padding-bottom: 8px;
-                        spacing: 0px;
+                        padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 0px;
                         M3Slider {
-                            label: "Bright";
-                            minimum: -1.0; maximum: 1.0;
-                            value <=> root.brightness;
+                            label: "Bright"; minimum: -1.0; maximum: 1.0; value <=> root.brightness;
                             value-text: round(root.brightness * 100) + "%";
                             released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
                         }
                         M3Slider {
-                            label: "Contrast";
-                            minimum: 0.5; maximum: 2.0;
-                            value <=> root.contrast;
+                            label: "Contrast"; minimum: 0.5; maximum: 2.0; value <=> root.contrast;
                             value-text: round(root.contrast * 100) + "%";
                             released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
                         }
                         M3Slider {
-                            label: "Sharp";
-                            minimum: 0.0; maximum: 1.0;
-                            value <=> root.sharpness;
+                            label: "Sharp"; minimum: 0.0; maximum: 1.0; value <=> root.sharpness;
                             value-text: round(root.sharpness * 100) + "%";
                             released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
                         }
                         M3Slider {
-                            label: "Thresh";
-                            minimum: 0.0; maximum: 1.0;
-                            value <=> root.threshold;
+                            label: "Thresh"; minimum: 0.0; maximum: 1.0; value <=> root.threshold;
                             value-text: round(root.threshold * 100) + "%";
                             released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
                         }
                         HorizontalLayout {
-                            alignment: end;
-                            padding-top: 2px;
+                            alignment: end; padding-top: 2px;
                             M3OutlinedButton {
-                                text: "Reset";
-                                icon: "reset";
-                                height: 32px;
+                                text: "Reset"; icon: "reset"; height: 32px;
                                 clicked => { root.reset-adjustments-clicked(); }
                             }
                         }
                     }
 
-                    // SUBFOLDER 3: ROTATE & STRAIGHTEN
+                    // 3: ROTATE & STRAIGHTEN
                     if root.editor-tab == 3: VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 8px;
+                        padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px; spacing: 8px;
                         HorizontalLayout {
                             spacing: 6px;
                             M3OutlinedButton { text: "90°"; icon: "rotate"; horizontal-stretch: 1; clicked => { root.rotate-90-clicked(); } }
@@ -1021,39 +980,24 @@ export component MainWindow inherits Window {
                             M3OutlinedButton { text: "Reset"; icon: "reset"; horizontal-stretch: 1; clicked => { root.reset-rotation-clicked(); } }
                         }
                         HorizontalLayout {
-                            spacing: 6px;
-                            alignment: space-between;
-                            M3OutlinedButton { text: "-1°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(-1.0); } }
-                            M3OutlinedButton { text: "-0.2°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(-0.2); } }
+                            spacing: 6px; alignment: space-between;
+                            M3OutlinedButton { text: "-1°"; horizontal-stretch: 1; height: 34px; clicked => { root.fine-rotate-step(-1.0); } }
+                            M3OutlinedButton { text: "-0.2°"; horizontal-stretch: 1; height: 34px; clicked => { root.fine-rotate-step(-0.2); } }
                             Text {
                                 text: (round(root.fine-rotation * 10) / 10) + "°";
-                                color: Theme.on-surface;
-                                font-size: 13px;
-                                font-weight: 700;
-                                min-width: 46px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                                color: Theme.on-surface; font-size: 13px; font-weight: 700;
+                                min-width: 44px; horizontal-alignment: center; vertical-alignment: center;
                             }
-                            M3OutlinedButton { text: "+0.2°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(0.2); } }
-                            M3OutlinedButton { text: "+1°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(1.0); } }
+                            M3OutlinedButton { text: "+0.2°"; horizontal-stretch: 1; height: 34px; clicked => { root.fine-rotate-step(0.2); } }
+                            M3OutlinedButton { text: "+1°"; horizontal-stretch: 1; height: 34px; clicked => { root.fine-rotate-step(1.0); } }
                         }
                     }
 
-                    // SUBFOLDER 4: PAPER, QUALITY & LAYOUT
+                    // 4: PAPER, ORIENTATION, SCALING & PICTURE RESOLUTION
                     if root.editor-tab == 4: VerticalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 8px;
+                        padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 6px;
                         HorizontalLayout {
-                            spacing: 6px;
-                            M3Chip { label: "Low"; horizontal-stretch: 1; active: root.selected-quality == 0; clicked => { root.select-quality(0); } }
-                            M3Chip { label: "Med"; horizontal-stretch: 1; active: root.selected-quality == 1; clicked => { root.select-quality(1); } }
-                            M3Chip { label: "High"; horizontal-stretch: 1; active: root.selected-quality == 2; clicked => { root.select-quality(2); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 5px;
+                            spacing: 4px;
                             M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-paper == 0; clicked => { root.select-paper(0); } }
                             M3Chip { label: "A3"; horizontal-stretch: 1; active: root.selected-paper == 1; clicked => { root.select-paper(1); } }
                             M3Chip { label: "A4"; horizontal-stretch: 1; active: root.selected-paper == 2; clicked => { root.select-paper(2); } }
@@ -1064,37 +1008,79 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 6px;
                             M3Chip { label: "Portrait"; horizontal-stretch: 1; active: root.selected-orientation == 0; clicked => { root.select-orientation(0); } }
-                            M3Chip { label: "Landscape"; horizontal-stretch: 1; active: root.selected-orientation == 1; clicked => { root.select-orientation(1); } }
+                            M3Chip { label: "Land"; horizontal-stretch: 1; active: root.selected-orientation == 1; clicked => { root.select-orientation(1); } }
                             M3Chip { label: "Auto"; horizontal-stretch: 1; active: root.selected-orientation == 2; clicked => { root.select-orientation(2); } }
+                            M3Chip { label: "Fit"; horizontal-stretch: 1; active: root.selected-scaling == 0; clicked => { root.select-scaling(0); } }
+                            M3Chip { label: "Fill"; horizontal-stretch: 1; active: root.selected-scaling == 1; clicked => { root.select-scaling(1); } }
                         }
-                        M3FilledButton {
-                            text: "Apply Layout to All Pages";
-                            icon: "check";
-                            height: 40px;
-                            clicked => { root.apply-layout-all-clicked(); }
+                        M3Slider {
+                            label: "Res";
+                            minimum: 640.0; maximum: 3600.0;
+                            value <=> root.editor-resolution-px;
+                            value-text: round(root.editor-resolution-px) + "px";
+                            released(v) => { root.resolution-changed(root.editor-resolution-px, root.editor-jpeg-quality); }
+                        }
+                        M3Slider {
+                            label: "JPEG Q";
+                            minimum: 40.0; maximum: 100.0;
+                            value <=> root.editor-jpeg-quality;
+                            value-text: round(root.editor-jpeg-quality) + "%";
+                            released(v) => { root.resolution-changed(root.editor-resolution-px, root.editor-jpeg-quality); }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: space-between;
+                            Text {
+                                text: root.editor-est-size != "" ? ("Est: " + root.editor-est-size) : "Adjust to update";
+                                color: Theme.secondary-text; font-size: 11px; font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            M3FilledButton {
+                                text: "Apply to All"; icon: "check"; height: 34px;
+                                clicked => { root.apply-layout-all-clicked(); }
+                            }
                         }
                     }
                 }
 
-                // Edit Page Tool Icon Rail (mathematically equal 1/5th spacing!)
+                // Edit Page Tool Rail with SINGLE TRAVELING BOUNCY PILL + MORPHING ICON!
                 tool-rail := Rectangle {
-                    height: 62px;
-                    vertical-stretch: 0;
+                    height: 58px; vertical-stretch: 0;
                     background: Theme.surface;
-                    animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                     property <length> slot-w: (self.width - 12px) / 5;
 
                     Rectangle {
                         y: 0px; height: 1px; width: 100%;
                         background: Theme.outline.with-alpha(0.25);
                     }
-                    M3ToolTab {
-                        x: 6px + 0 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+
+                    // Traveling bouncy pill carrying live cross-morphing icon
+                    Rectangle {
+                        width: 48px; height: 28px;
+                        x: 6px + root.editor-tab * tool-rail.slot-w + (tool-rail.slot-w - self.width) / 2;
+                        y: 5px;
+                        border-radius: 14px;
+                        background: Theme.primary-container;
+                        animate x {
+                            duration: 400ms;
+                            easing: cubic-bezier(0.32, 1.90, 0.50, 1.0);
+                        }
+                        M3MorphToolIcon {
+                            active-index: root.editor-tab;
+                            size: 19px;
+                            tint: Theme.on-primary-container;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    M3ToolSlot {
+                        x: 6px + 0 * tool-rail.slot-w; y: 0px; width: tool-rail.slot-w; height: 56px;
                         label: "Crop"; icon: "crop"; active: root.editor-tab == 0;
                         clicked => { root.editor-tab = 0; }
                     }
-                    M3ToolTab {
-                        x: 6px + 1 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                    M3ToolSlot {
+                        x: 6px + 1 * tool-rail.slot-w; y: 0px; width: tool-rail.slot-w; height: 56px;
                         label: "Filter"; icon: "filter"; active: root.editor-tab == 1;
                         clicked => {
                             if (root.editor-tab == 0 && root.has-editor-original) {
@@ -1103,8 +1089,8 @@ export component MainWindow inherits Window {
                             root.editor-tab = 1;
                         }
                     }
-                    M3ToolTab {
-                        x: 6px + 2 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                    M3ToolSlot {
+                        x: 6px + 2 * tool-rail.slot-w; y: 0px; width: tool-rail.slot-w; height: 56px;
                         label: "Adjust"; icon: "tune"; active: root.editor-tab == 2;
                         clicked => {
                             if (root.editor-tab == 0 && root.has-editor-original) {
@@ -1113,8 +1099,8 @@ export component MainWindow inherits Window {
                             root.editor-tab = 2;
                         }
                     }
-                    M3ToolTab {
-                        x: 6px + 3 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                    M3ToolSlot {
+                        x: 6px + 3 * tool-rail.slot-w; y: 0px; width: tool-rail.slot-w; height: 56px;
                         label: "Rotate"; icon: "rotate"; active: root.editor-tab == 3;
                         clicked => {
                             if (root.editor-tab == 0 && root.has-editor-original) {
@@ -1123,8 +1109,8 @@ export component MainWindow inherits Window {
                             root.editor-tab = 3;
                         }
                     }
-                    M3ToolTab {
-                        x: 6px + 4 * tool-rail.slot-w; y: 4px; width: tool-rail.slot-w;
+                    M3ToolSlot {
+                        x: 6px + 4 * tool-rail.slot-w; y: 0px; width: tool-rail.slot-w; height: 56px;
                         label: "Layout"; icon: "pages"; active: root.editor-tab == 4;
                         clicked => {
                             if (root.editor-tab == 0 && root.has-editor-original) {
@@ -1136,10 +1122,9 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // === SCREEN 3: PAGE MANAGER (2-column preview thumbnail grid!) ===
+            // === SCREEN 3: PAGE MANAGER (2-col thumbnail grid + batch select/delete!) ===
             if root.active-screen == 3: Flickable {
-                width: 100%;
-                height: 100%;
+                width: 100%; height: 100%;
                 viewport-height: pages-content.preferred-height;
                 viewport-width: self.width;
 
@@ -1149,36 +1134,65 @@ export component MainWindow inherits Window {
                     spacing: 12px;
 
                     HorizontalLayout {
-                        spacing: 10px;
+                        spacing: 8px;
                         M3FilledButton {
-                            text: "Keep Scanning";
-                            icon: "camera";
-                            horizontal-stretch: 1;
+                            text: "Scan"; icon: "camera"; height: 42px; horizontal-stretch: 1;
                             clicked => { root.navigate-to(1); }
                         }
                         M3OutlinedButton {
-                            text: "Import";
-                            icon: "gallery";
-                            height: 46px;
-                            horizontal-stretch: 1;
+                            text: "Import"; icon: "gallery"; height: 42px; horizontal-stretch: 1;
                             clicked => { root.import-gallery-clicked(); }
+                        }
+                        if root.page-count > 0: M3OutlinedButton {
+                            text: root.pages-select-mode ? "Done" : "Select";
+                            icon: root.pages-select-mode ? "check" : "select";
+                            selected: root.pages-select-mode;
+                            height: 42px; horizontal-stretch: 1;
+                            clicked => {
+                                root.pages-select-mode = !root.pages-select-mode;
+                                if (!root.pages-select-mode) { root.pages-clear-selection(); }
+                            }
+                        }
+                    }
+
+                    // Batch Action Bar for Pages
+                    if root.pages-select-mode && root.page-count > 0: M3Card {
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            M3OutlinedButton {
+                                text: "All"; icon: "select"; height: 34px; horizontal-stretch: 1;
+                                clicked => { root.pages-select-all(); }
+                            }
+                            Text {
+                                text: root.pages-selected-count + " sel";
+                                color: Theme.on-surface; font-size: 12px; font-weight: 700;
+                                vertical-alignment: center; horizontal-alignment: center;
+                                min-width: 48px;
+                            }
+                            M3OutlinedButton {
+                                text: "Delete"; icon: "delete"; destructive: true; height: 34px; horizontal-stretch: 1;
+                                clicked => {
+                                    if (root.pages-selected-count > 0) {
+                                        root.pages-delete-selected();
+                                        root.pages-select-mode = false;
+                                    }
+                                }
+                            }
                         }
                     }
 
                     if root.page-rows.length == 0: M3Card {
                         VerticalLayout {
-                            padding: 28px;
-                            spacing: 10px;
+                            padding: 28px; spacing: 10px;
                             HorizontalLayout {
                                 alignment: center;
                                 M3Icon { name: "pages"; size: 36px; tint: Theme.secondary-text; }
                             }
                             Text {
                                 text: "No pages yet. Scan or import pages to build your document.";
-                                color: Theme.secondary-text;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                                horizontal-alignment: center;
+                                color: Theme.secondary-text; font-size: 13px;
+                                wrap: word-wrap; horizontal-alignment: center;
                             }
                         }
                     }
@@ -1188,7 +1202,9 @@ export component MainWindow inherits Window {
                         PageGridCard {
                             horizontal-stretch: 1;
                             page: row.left;
+                            select-mode: root.pages-select-mode;
                             open-edit(i) => { root.page-selected(i); root.navigate-to(2); }
+                            toggle-check(i) => { root.pages-toggle-check(i); }
                             move-prev(i) => { root.page-move-up(i); }
                             move-next(i) => { root.page-move-down(i); }
                             duplicate(i) => { root.page-duplicate(i); }
@@ -1197,99 +1213,77 @@ export component MainWindow inherits Window {
                         if row.has-right: PageGridCard {
                             horizontal-stretch: 1;
                             page: row.right;
+                            select-mode: root.pages-select-mode;
                             open-edit(i) => { root.page-selected(i); root.navigate-to(2); }
+                            toggle-check(i) => { root.pages-toggle-check(i); }
                             move-prev(i) => { root.page-move-up(i); }
                             move-next(i) => { root.page-move-down(i); }
                             duplicate(i) => { root.page-duplicate(i); }
                             delete(i) => { root.page-delete(i); }
                         }
-                        if !row.has-right: Rectangle {
-                            horizontal-stretch: 1;
-                            background: transparent;
-                        }
+                        if !row.has-right: Rectangle { horizontal-stretch: 1; background: transparent; }
                     }
                 }
             }
 
             // === SCREEN 4: EXPORT ===
             if root.active-screen == 4: Flickable {
-                width: 100%;
-                height: 100%;
+                width: 100%; height: 100%;
                 viewport-height: export-content.preferred-height;
                 viewport-width: self.width;
 
                 export-content := VerticalLayout {
-                    width: parent.width;
-                    padding: 16px;
-                    spacing: 14px;
+                    width: parent.width; padding: 16px; spacing: 14px;
 
                     M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                            padding: 16px; spacing: 10px;
                             Text { text: "Filename"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
                             Rectangle {
-                                height: 46px;
-                                border-radius: 12px;
-                                background: Theme.surface;
-                                border-width: 1px;
-                                border-color: Theme.outline;
+                                height: 46px; border-radius: 12px;
+                                background: Theme.surface; border-width: 1px; border-color: Theme.outline;
                                 filename-input := TextInput {
-                                    text <=> root.export-filename;
-                                    color: Theme.on-surface;
-                                    font-size: 15px;
-                                    x: 12px; y: 0px; height: 100%;
-                                    width: parent.width - 24px;
+                                    text <=> root.export-filename; color: Theme.on-surface; font-size: 15px;
+                                    x: 12px; y: 0px; height: 100%; width: parent.width - 24px;
                                     vertical-alignment: center;
                                 }
                             }
                             Text {
                                 text: "Total pages: " + root.page-count;
-                                color: Theme.secondary-text;
-                                font-size: 13px;
+                                color: Theme.secondary-text; font-size: 13px;
                             }
                         }
                     }
 
                     M3FilledButton {
                         text: root.is-busy ? "Generating PDF..." : "Generate & Save PDF";
-                        icon: "export";
-                        enabled: root.page-count > 0 && !root.is-busy;
+                        icon: "export"; enabled: root.page-count > 0 && !root.is-busy;
                         clicked => { root.export-pdf-clicked(root.export-filename); }
                     }
 
                     if root.last-export-size != "": M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 12px;
+                            padding: 16px; spacing: 12px;
                             HorizontalLayout {
                                 spacing: 8px;
                                 VerticalLayout {
                                     alignment: center;
-                                    M3Icon { name: "check"; size: 20px; tint: Theme.primary; }
+                                    M3Icon { name: "check"; size: 20px; active: true; tint: Theme.primary; }
                                 }
                                 Text {
                                     text: "PDF Ready (" + root.last-export-size + ")";
-                                    color: Theme.primary;
-                                    font-size: 15px;
-                                    font-weight: 700;
+                                    color: Theme.primary; font-size: 15px; font-weight: 700;
                                     vertical-alignment: center;
                                 }
                             }
                             HorizontalLayout {
                                 spacing: 10px;
                                 M3OutlinedButton {
-                                    text: "Open PDF";
-                                    icon: "pdf";
-                                    height: 44px;
-                                    horizontal-stretch: 1;
+                                    text: "Open PDF"; icon: "pdf"; height: 44px; horizontal-stretch: 1;
                                     clicked => { root.open-pdf-clicked(root.last-export-path); }
                                 }
                                 M3FilledButton {
-                                    text: "Share PDF";
-                                    icon: "share";
-                                    height: 44px;
-                                    horizontal-stretch: 1;
+                                    text: "Share PDF"; icon: "share"; height: 44px; horizontal-stretch: 1;
                                     clicked => { root.share-pdf-clicked(root.last-export-path); }
                                 }
                             }
@@ -1300,20 +1294,16 @@ export component MainWindow inherits Window {
 
             // === SCREEN 5: SETTINGS ===
             if root.active-screen == 5: Flickable {
-                width: 100%;
-                height: 100%;
+                width: 100%; height: 100%;
                 viewport-height: settings-content.preferred-height;
                 viewport-width: self.width;
 
                 settings-content := VerticalLayout {
-                    width: parent.width;
-                    padding: 16px;
-                    spacing: 12px;
+                    width: parent.width; padding: 16px; spacing: 12px;
 
                     M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                            padding: 16px; spacing: 10px;
                             Text { text: "Appearance"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
                             HorizontalLayout {
                                 spacing: 8px;
@@ -1326,19 +1316,18 @@ export component MainWindow inherits Window {
 
                     M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 12px;
+                            padding: 16px; spacing: 12px;
                             Text { text: "Accent Colour"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
                             HorizontalLayout {
                                 alignment: space-between;
                                 for preset in root.accent-presets: Rectangle {
-                                    width: root.accent-hex-input == preset.hex ? 32px : 26px;
-                                    height: root.accent-hex-input == preset.hex ? 32px : 26px;
+                                    width: root.accent-hex-input == preset.hex ? 34px : 26px;
+                                    height: root.accent-hex-input == preset.hex ? 34px : 26px;
                                     border-radius: self.width / 2;
                                     background: preset.col;
                                     border-width: root.accent-hex-input == preset.hex ? 3px : 1px;
                                     border-color: root.accent-hex-input == preset.hex ? Theme.on-surface : Theme.outline;
-                                    animate width, height { duration: 240ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1.0); }
+                                    animate width, height { duration: 320ms; easing: cubic-bezier(0.30, 2.05, 0.50, 1.0); }
                                     TouchArea {
                                         clicked => {
                                             root.accent-hex-input = preset.hex;
@@ -1350,31 +1339,20 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 8px;
                                 Rectangle {
-                                    height: 40px;
-                                    horizontal-stretch: 1;
-                                    border-radius: 12px;
-                                    background: Theme.surface;
-                                    border-width: 1px;
-                                    border-color: Theme.outline;
+                                    height: 40px; horizontal-stretch: 1; border-radius: 12px;
+                                    background: Theme.surface; border-width: 1px; border-color: Theme.outline;
                                     hex-input := TextInput {
-                                        text <=> root.accent-hex-input;
-                                        color: Theme.on-surface;
-                                        font-size: 14px;
-                                        x: 12px; y: 0px; height: 100%;
-                                        width: parent.width - 24px;
+                                        text <=> root.accent-hex-input; color: Theme.on-surface; font-size: 14px;
+                                        x: 12px; y: 0px; height: 100%; width: parent.width - 24px;
                                         vertical-alignment: center;
                                     }
                                 }
                                 M3FilledButton {
-                                    text: "Apply";
-                                    height: 40px;
-                                    min-width: 72px;
+                                    text: "Apply"; height: 40px; min-width: 72px;
                                     clicked => { root.set-accent-hex(root.accent-hex-input); }
                                 }
                                 M3OutlinedButton {
-                                    text: "Reset";
-                                    height: 40px;
-                                    min-width: 68px;
+                                    text: "Reset"; height: 40px; min-width: 68px;
                                     clicked => { root.reset-accent-clicked(); }
                                 }
                             }
@@ -1383,8 +1361,7 @@ export component MainWindow inherits Window {
 
                     M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 6px;
+                            padding: 16px; spacing: 6px;
                             Text { text: "Scanning Defaults"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
                             M3Switch { label: "Automatic crop on capture"; checked <=> root.auto-crop; toggled(v) => { root.toggle-auto-crop(v); } }
                             M3Switch { label: "Automatic capture when stable"; checked <=> root.auto-capture; toggled(v) => { root.toggle-auto-capture(v); } }
@@ -1393,13 +1370,11 @@ export component MainWindow inherits Window {
 
                     M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                            padding: 16px; spacing: 10px;
                             Text { text: "Storage"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
                             Text { text: root.storage-summary; color: Theme.secondary-text; font-size: 13px; wrap: word-wrap; }
                             M3OutlinedButton {
-                                text: "Clean Temporary Files";
-                                icon: "delete";
+                                text: "Clean Temporary Files"; icon: "delete";
                                 clicked => { root.cleanup-temp-clicked(); }
                             }
                         }
@@ -1407,58 +1382,93 @@ export component MainWindow inherits Window {
 
                     M3Card {
                         VerticalLayout {
-                            padding: 16px;
-                            spacing: 4px;
+                            padding: 16px; spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.4 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.5 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }
                 }
             }
 
-            // Sleek floating springy toast pill (auto-dismissed, zero layout jump!)
+            // Inline Rename PDF Modal
+            if root.rename-modal-open: Rectangle {
+                width: 100%; height: 100%;
+                background: #000000.with-alpha(0.55);
+                TouchArea {}
+                M3Card {
+                    width: min(parent.width - 40px, 360px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Rename PDF"; color: Theme.on-surface; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                            M3OutlinedButton {
+                                icon: "close"; height: 32px;
+                                clicked => { root.rename-modal-open = false; }
+                            }
+                        }
+                        Rectangle {
+                            height: 44px; border-radius: 12px;
+                            background: Theme.surface; border-width: 1px; border-color: Theme.outline;
+                            TextInput {
+                                text <=> root.rename-input-text; color: Theme.on-surface; font-size: 14px;
+                                x: 12px; y: 0px; height: 100%; width: parent.width - 24px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            M3OutlinedButton {
+                                text: "Cancel"; horizontal-stretch: 1;
+                                clicked => { root.rename-modal-open = false; }
+                            }
+                            M3FilledButton {
+                                text: "Save"; icon: "check"; horizontal-stretch: 1;
+                                clicked => {
+                                    root.rename-pdf-confirm(root.rename-target-path, root.rename-input-text);
+                                    root.rename-modal-open = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Sleek floating bouncy toast pill
             Rectangle {
                 x: (parent.width - self.width) / 2;
-                y: root.toast-visible ? parent.height - self.height - 14px : parent.height + 12px;
+                y: root.toast-visible ? parent.height - self.height - 14px : parent.height + 16px;
                 opacity: root.toast-visible ? 1.0 : 0.0;
-                height: 34px;
-                border-radius: 17px;
-                background: #0F172A.with-alpha(0.92);
-                border-width: 1px;
-                border-color: Theme.primary.with-alpha(0.5);
+                height: 34px; border-radius: 17px;
+                background: #0F172A.with-alpha(0.94);
+                border-width: 1px; border-color: Theme.primary.with-alpha(0.55);
 
                 animate y {
-                    duration: 280ms;
-                    easing: cubic-bezier(0.34, 1.56, 0.64, 1.0);
+                    duration: 360ms;
+                    easing: cubic-bezier(0.30, 2.05, 0.50, 1.0);
                 }
-                animate opacity {
-                    duration: 200ms;
-                    easing: ease-out;
-                }
+                animate opacity { duration: 220ms; easing: ease-out; }
 
                 HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    alignment: center;
+                    padding-left: 16px; padding-right: 16px; alignment: center;
                     Text {
-                        text: root.status-message;
-                        color: #FFFFFF;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        overflow: elide;
+                        text: root.status-message; color: #FFFFFF;
+                        font-size: 12px; font-weight: 600;
+                        vertical-alignment: center; overflow: elide;
                     }
                 }
             }
         }
 
-        // Bottom Material 3 Main Dock (mathematically guaranteed even 1/6th spacing!)
+        // Bottom Main Dock with SINGLE TRAVELING BOUNCY PILL + TRUE MORPHING ICON!
         dock := Rectangle {
             height: 66px + root.bottom-inset * 1px;
             vertical-stretch: 0;
             background: Theme.surface;
-            animate background { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
             property <length> slot-w: self.width / 6;
 
             Rectangle {
@@ -1466,33 +1476,55 @@ export component MainWindow inherits Window {
                 background: Theme.outline.with-alpha(0.25);
             }
 
-            M3NavItem {
-                x: 0 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+            // Shared traveling pill carrying live cross-morphing icon (Home -> Scan -> Edit...)
+            Rectangle {
+                width: 52px; height: 30px;
+                x: root.active-screen * dock.slot-w + (dock.slot-w - self.width) / 2;
+                y: 5px;
+                border-radius: 15px;
+                background: Theme.primary-container;
+
+                animate x {
+                    duration: 420ms;
+                    easing: cubic-bezier(0.32, 1.90, 0.50, 1.0);
+                }
+
+                M3MorphNavIcon {
+                    active-index: root.active-screen;
+                    size: 20px;
+                    tint: Theme.on-primary-container;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            M3DockSlot {
+                x: 0 * dock.slot-w; y: 0px; width: dock.slot-w; height: 60px;
                 label: "Home"; icon: "home"; active: root.active-screen == 0;
                 clicked => { root.navigate-to(0); }
             }
-            M3NavItem {
-                x: 1 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+            M3DockSlot {
+                x: 1 * dock.slot-w; y: 0px; width: dock.slot-w; height: 60px;
                 label: "Scan"; icon: "scan"; active: root.active-screen == 1;
                 clicked => { root.navigate-to(1); }
             }
-            M3NavItem {
-                x: 2 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+            M3DockSlot {
+                x: 2 * dock.slot-w; y: 0px; width: dock.slot-w; height: 60px;
                 label: "Edit"; icon: "edit"; active: root.active-screen == 2;
                 clicked => { root.navigate-to(2); }
             }
-            M3NavItem {
-                x: 3 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+            M3DockSlot {
+                x: 3 * dock.slot-w; y: 0px; width: dock.slot-w; height: 60px;
                 label: "Pages"; icon: "pages"; active: root.active-screen == 3;
                 clicked => { root.navigate-to(3); }
             }
-            M3NavItem {
-                x: 4 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+            M3DockSlot {
+                x: 4 * dock.slot-w; y: 0px; width: dock.slot-w; height: 60px;
                 label: "Export"; icon: "export"; active: root.active-screen == 4;
                 clicked => { root.navigate-to(4); }
             }
-            M3NavItem {
-                x: 5 * dock.slot-w; y: 4px; width: dock.slot-w; height: 58px;
+            M3DockSlot {
+                x: 5 * dock.slot-w; y: 0px; width: dock.slot-w; height: 60px;
                 label: "Settings"; icon: "settings"; active: root.active-screen == 5;
                 clicked => { root.navigate-to(5); }
             }

@@ -112,6 +112,12 @@ pub struct PageConfig {
     pub orientation: PageOrientation,
     pub scaling: PageScaling,
     pub quality: QualityPreset,
+    /// Optional custom max long-edge dimension in pixels (overrides preset when set).
+    #[serde(default)]
+    pub custom_max_edge_px: Option<u32>,
+    /// Optional custom JPEG quality in `30..=100` (overrides preset when set).
+    #[serde(default)]
+    pub custom_jpeg_quality: Option<u8>,
     pub filter: FilterKind,
     pub adjustments: FilterAdjustments,
     pub crop_quad: CropQuad,
@@ -126,6 +132,8 @@ impl Default for PageConfig {
             orientation: PageOrientation::Auto,
             scaling: PageScaling::FitToPage,
             quality: QualityPreset::High,
+            custom_max_edge_px: None,
+            custom_jpeg_quality: None,
             filter: FilterKind::AutoColor,
             adjustments: FilterAdjustments::default(),
             crop_quad: CropQuad::full_frame(),
@@ -136,6 +144,19 @@ impl Default for PageConfig {
 }
 
 impl PageConfig {
+    /// Effective max long-edge pixel resolution for export.
+    pub fn effective_max_edge_px(&self) -> u32 {
+        self.custom_max_edge_px
+            .unwrap_or_else(|| self.quality.max_long_edge())
+            .clamp(480, 4800)
+    }
+
+    /// Effective JPEG compression quality (`30..=100`) for export.
+    pub fn effective_jpeg_quality(&self) -> u8 {
+        self.custom_jpeg_quality
+            .unwrap_or_else(|| self.quality.jpeg_quality())
+            .clamp(30, 100)
+    }
     /// Calculates physical PDF page size and image draw box in points (`pt`).
     pub fn resolve_layout(&self, img_w: u32, img_h: u32) -> Result<ResolvedPageLayout> {
         let iw = img_w.max(1) as f32;

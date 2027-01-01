@@ -140,6 +140,39 @@ impl StorageManager {
         entries.sort_by(|a, b| b.0.cmp(&a.0));
         Ok(entries.into_iter().map(|(_, p)| p).collect())
     }
+
+    /// Deletes a saved PDF file inside the app's `pdfs/` directory.
+    pub fn delete_pdf(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| AsapError::io(path, e))?;
+        }
+        Ok(())
+    }
+
+    /// Renames a saved PDF file inside `pdfs/` safely, returning the new path.
+    pub fn rename_pdf(&self, path: &Path, new_name: &str) -> Result<PathBuf> {
+        if !path.exists() {
+            return Err(AsapError::io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "PDF file not found"),
+            ));
+        }
+        let target = self.pdf_path(new_name);
+        if target == path {
+            return Ok(target);
+        }
+        if target.exists() {
+            return Err(AsapError::io(
+                &target,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "A PDF with that name already exists",
+                ),
+            ));
+        }
+        std::fs::rename(path, &target).map_err(|e| AsapError::io(&target, e))?;
+        Ok(target)
+    }
 }
 
 /// Formats a byte count into a human-readable string (e.g. `1.42 MB`).

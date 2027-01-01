@@ -5,8 +5,10 @@ use crate::{AccentPresetItem, MainWindow, PageRow, PageSummary, SavedPdfSummary,
 use asap_core::crop::{CropHistory, CropQuad, Point2D};
 use asap_core::document_detection::detect_document;
 use asap_core::filters::{FilterAdjustments, FilterKind};
-use asap_core::image_processing::{downscale_if_needed, load_image, QualityPreset};
-use asap_core::page_manager::{Document, DocumentPage, PageConfig, PageOrientation, PaperSize};
+use asap_core::image_processing::{downscale_if_needed, encode_jpeg_bytes, load_image};
+use asap_core::page_manager::{
+    Document, DocumentPage, PageConfig, PageOrientation, PageScaling, PaperSize,
+};
 use asap_core::pdf_engine::{export_document_to_pdf, PdfExportOptions, PdfMetadata};
 use asap_core::settings::AppSettings;
 use asap_core::storage::{format_file_size, StorageManager};
@@ -16,7 +18,7 @@ use asap_core::worker::BackgroundWorker;
 use asap_core::process_page_image;
 use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -53,6 +55,8 @@ pub struct AppController {
     pub system_is_dark: bool,
     pub worker: BackgroundWorker,
     pub thumbnails: HashMap<String, Image>,
+    pub selected_pages_batch: HashSet<String>,
+    pub selected_pdfs_batch: HashSet<String>,
 }
 
 impl AppController {
@@ -69,6 +73,8 @@ impl AppController {
             system_is_dark,
             worker: BackgroundWorker::new(),
             thumbnails: HashMap::new(),
+            selected_pages_batch: HashSet::new(),
+            selected_pdfs_batch: HashSet::new(),
         }
     }
 
@@ -163,28 +169,41 @@ impl AppController {
             self.thumbnails
                 .insert(page.id.clone(), Image::from_rgba8(thumb_buf));
 
-            // Update live paper-size & orientation sheet preview frame!
+            // Update live paper-size, orientation, scaling & resolution preview!
             let has_frame = !matches!(page.config.paper_size, PaperSize::Original);
             ui.set_editor_has_paper_frame(has_frame);
+            ui.set_editor_paper_scale(paper_visual_scale(page.config.paper_size));
+            ui.set_editor_fill_mode(matches!(page.config.scaling, PageScaling::FillPage));
             if let Ok(layout) = page.config.resolve_layout(processed.width(), processed.height()) {
                 let aspect = (layout.page_width_pt / layout.page_height_pt.max(1.0)).clamp(0.25, 4.0);
                 ui.set_editor_paper_aspect(aspect);
             }
+            let max_edge = page.config.effective_max_edge_px();
+            let jpeg_q = page.config.effective_jpeg_quality();
+            let dims_hint = paper_dims_label(page.config.paper_size, page.config.orientation, processed.width(), processed.height());
             ui.set_editor_layout_label(
                 format!(
-                    "{} • {} • {}",
-                    page.config.paper_size.label(),
-                    orientation_label(page.config.orientation),
-                    quality_label(page.config.quality)
+                    "{} • {} • {}px",
+                    dims_hint,
+                    scaling_label(page.config.scaling),
+                    max_edge,
                 )
                 .into(),
             );
+            ui.set_editor_resolution_px(max_edge as f32);
+            ui.set_editor_jpeg_quality(jpeg_q as f32);
+
+            // Fast estimated JPEG size for current resolution + quality setting
+            let est_img = downscale_if_needed(&processed, max_edge);
+            if let Ok(bytes) = encode_jpeg_bytes(&est_img, jpeg_q) {
+                ui.set_editor_est_size(format_file_size(bytes.len() as u64).into());
+            }
 
             ui.set_current_page_label(format!("Page {}", idx + 1).into());
             ui.set_selected_filter(filter_to_index(page.config.filter));
-            ui.set_selected_quality(quality_to_index(page.config.quality));
             ui.set_selected_paper(paper_to_index(page.config.paper_size));
             ui.set_selected_orientation(orientation_to_index(page.config.orientation));
+            ui.set_selected_scaling(scaling_to_index(page.config.scaling));
             ui.set_brightness(page.config.adjustments.brightness);
             ui.set_contrast(page.config.adjustments.contrast);
             ui.set_sharpness(page.config.adjustments.sharpness);
@@ -199,6 +218,7 @@ impl AppController {
 
     pub fn refresh_page_list(&self, ui: &MainWindow) {
         ui.set_page_count(self.document.page_count() as i32);
+        ui.set_pages_selected_count(self.selected_pages_batch.len() as i32);
         let items: Vec<PageSummary> = self
             .document
             .pages
@@ -213,6 +233,7 @@ impl AppController {
                     has_thumbnail,
                     thumbnail: thumb.unwrap_or_default(),
                     selected: self.active_page_idx == Some(i),
+                    batch_checked: self.selected_pages_batch.contains(&p.id),
                 }
             })
             .collect();
@@ -240,6 +261,7 @@ impl AppController {
 
     pub fn refresh_saved_pdfs(&self, ui: &MainWindow) {
         let pdfs = self.storage.list_saved_pdfs().unwrap_or_default();
+        ui.set_pdfs_selected_count(self.selected_pdfs_batch.len() as i32);
         let items: Vec<SavedPdfSummary> = pdfs
             .into_iter()
             .map(|path| {
@@ -248,10 +270,13 @@ impl AppController {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "scan.pdf".to_string());
                 let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let path_str = path.to_string_lossy().into_owned();
+                let checked = self.selected_pdfs_batch.contains(&path_str);
                 SavedPdfSummary {
                     name: name.into(),
                     size_label: format_file_size(size).into(),
-                    path: path.to_string_lossy().into_owned().into(),
+                    path: path_str.into(),
+                    checked,
                 }
             })
             .collect();
@@ -463,17 +488,36 @@ pub fn bind_ui_callbacks(
     {
         let state = Rc::clone(&state);
         let weak = ui.as_weak();
-        ui.on_select_quality(move |idx| {
+        ui.on_select_scaling(move |idx| {
             let mut st = state.borrow_mut();
-            let q = index_to_quality(idx);
+            let scaling = index_to_scaling(idx);
             if let Some(active) = st.active_page_idx {
                 if let Some(page) = st.document.pages.get_mut(active) {
-                    page.config.quality = q;
+                    page.config.scaling = scaling;
                 }
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
-                show_toast(&ui, format!("Quality: {}", quality_label(q)));
+                show_toast(&ui, format!("Scaling: {}", scaling_label(scaling)));
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_resolution_changed(move |max_edge_px, jpeg_q| {
+            let mut st = state.borrow_mut();
+            let edge = (max_edge_px.round() as u32).clamp(640, 3600);
+            let q = (jpeg_q.round() as u8).clamp(40, 100);
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.custom_max_edge_px = Some(edge);
+                    page.config.custom_jpeg_quality = Some(q);
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                show_toast(&ui, format!("Resolution: {edge}px • Q{q}%"));
             }
         });
     }
@@ -748,17 +792,20 @@ pub fn bind_ui_callbacks(
             let mut st = state.borrow_mut();
             if let Some(active) = st.active_page_idx {
                 if let Some(cfg) = st.document.pages.get(active).map(|p| p.config.clone()) {
-                    st.document.apply_layout_to_all(
-                        cfg.paper_size,
-                        cfg.orientation,
-                        cfg.scaling,
-                        cfg.quality,
-                    );
+                    for p in &mut st.document.pages {
+                        p.config.paper_size = cfg.paper_size;
+                        p.config.orientation = cfg.orientation;
+                        p.config.scaling = cfg.scaling;
+                        p.config.quality = cfg.quality;
+                        p.config.custom_max_edge_px = cfg.custom_max_edge_px;
+                        p.config.custom_jpeg_quality = cfg.custom_jpeg_quality;
+                    }
                 }
             }
             if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
                 st.refresh_page_list(&ui);
-                show_toast(&ui, "Layout applied to all pages");
+                show_toast(&ui, "Layout & resolution applied to all pages");
             }
         });
     }
@@ -847,6 +894,68 @@ pub fn bind_ui_callbacks(
             }
         });
     }
+    // Batch Select & Delete Pages
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pages_toggle_check(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(id) = st.document.pages.get(idx as usize).map(|p| p.id.clone()) {
+                if !st.selected_pages_batch.remove(&id) {
+                    st.selected_pages_batch.insert(id);
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pages_select_all(move || {
+            let mut st = state.borrow_mut();
+            let all_ids: HashSet<String> = st.document.pages.iter().map(|p| p.id.clone()).collect();
+            st.selected_pages_batch = all_ids;
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pages_clear_selection(move || {
+            let mut st = state.borrow_mut();
+            st.selected_pages_batch.clear();
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pages_delete_selected(move || {
+            let mut st = state.borrow_mut();
+            let to_delete: Vec<String> = st.selected_pages_batch.drain().collect();
+            let count = to_delete.len();
+            for id in &to_delete {
+                let _ = st.document.delete_page(id);
+                st.thumbnails.remove(id);
+            }
+            st.active_page_idx = if st.document.pages.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, format!("Deleted {count} page(s)"));
+            }
+        });
+    }
 
     // Export PDF (runs on background worker)
     {
@@ -915,6 +1024,7 @@ pub fn bind_ui_callbacks(
                                         name: name.into(),
                                         size_label: size_label.into(),
                                         path: path.into(),
+                                        checked: false,
                                     })
                                     .collect();
                                 ui.set_saved_pdfs(ModelRc::new(VecModel::from(items)));
@@ -947,6 +1057,105 @@ pub fn bind_ui_callbacks(
     }
     {
         ui.on_share_pdf_clicked(move |path| on_share_pdf(path.as_str()));
+    }
+    // Delete, Rename & Batch Select Saved PDFs
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_delete_pdf_clicked(move |path| {
+            let mut st = state.borrow_mut();
+            let p = PathBuf::from(path.as_str());
+            let msg = match st.storage.delete_pdf(&p) {
+                Ok(()) => {
+                    st.selected_pdfs_batch.remove(path.as_str());
+                    "PDF deleted".to_string()
+                }
+                Err(err) => format!("Delete failed: {err}"),
+            };
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_saved_pdfs(&ui);
+                st.refresh_storage_summary(&ui);
+                show_toast(&ui, msg);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_rename_pdf_confirm(move |old_path, new_name| {
+            let mut st = state.borrow_mut();
+            let p = PathBuf::from(old_path.as_str());
+            let msg = match st.storage.rename_pdf(&p, new_name.as_str()) {
+                Ok(_) => "PDF renamed".to_string(),
+                Err(err) => format!("Rename failed: {err}"),
+            };
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_saved_pdfs(&ui);
+                show_toast(&ui, msg);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pdfs_toggle_check(move |path| {
+            let mut st = state.borrow_mut();
+            let key = path.to_string();
+            if !st.selected_pdfs_batch.remove(&key) {
+                st.selected_pdfs_batch.insert(key);
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_saved_pdfs(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pdfs_select_all(move || {
+            let mut st = state.borrow_mut();
+            let all: HashSet<String> = st
+                .storage
+                .list_saved_pdfs()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            st.selected_pdfs_batch = all;
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_saved_pdfs(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pdfs_clear_selection(move || {
+            let mut st = state.borrow_mut();
+            st.selected_pdfs_batch.clear();
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_saved_pdfs(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_pdfs_delete_selected(move || {
+            let mut st = state.borrow_mut();
+            let paths: Vec<String> = st.selected_pdfs_batch.drain().collect();
+            let mut deleted = 0usize;
+            for path in paths {
+                if st.storage.delete_pdf(&PathBuf::from(path)).is_ok() {
+                    deleted += 1;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_saved_pdfs(&ui);
+                st.refresh_storage_summary(&ui);
+                show_toast(&ui, format!("Deleted {deleted} PDF(s)"));
+            }
+        });
     }
 
     // Theme & Accent colour callbacks
@@ -1042,19 +1251,56 @@ fn index_to_filter(i: i32) -> FilterKind {
     }
 }
 
-fn quality_to_index(q: QualityPreset) -> i32 {
-    match q {
-        QualityPreset::Low => 0,
-        QualityPreset::Medium => 1,
-        QualityPreset::High => 2,
+fn paper_visual_scale(p: PaperSize) -> f32 {
+    match p {
+        PaperSize::Original => 1.0,
+        PaperSize::A3 => 1.0,
+        PaperSize::Legal => 0.94,
+        PaperSize::A4 => 0.87,
+        PaperSize::Letter => 0.84,
+        PaperSize::A5 => 0.72,
+        PaperSize::Custom { .. } => 0.88,
     }
 }
 
-fn index_to_quality(i: i32) -> QualityPreset {
-    match i {
-        0 => QualityPreset::Low,
-        1 => QualityPreset::Medium,
-        _ => QualityPreset::High,
+fn paper_dims_label(p: PaperSize, o: PageOrientation, img_w: u32, img_h: u32) -> String {
+    let land = match o {
+        PageOrientation::Landscape => true,
+        PageOrientation::Portrait => false,
+        PageOrientation::Auto => img_w > img_h,
+    };
+    let mm = match p {
+        PaperSize::Original => return format!("Original ({img_w}×{img_h} px)"),
+        PaperSize::A3 => (297, 420),
+        PaperSize::A4 => (210, 297),
+        PaperSize::A5 => (148, 210),
+        PaperSize::Letter => (216, 279),
+        PaperSize::Legal => (216, 356),
+        PaperSize::Custom { width_mm, height_mm } => (width_mm.round() as i32, height_mm.round() as i32),
+    };
+    let (w, h) = if land { (mm.1, mm.0) } else { (mm.0, mm.1) };
+    format!("{} ({w}×{h} mm)", p.label())
+}
+
+fn scaling_to_index(s: PageScaling) -> i32 {
+    match s {
+        PageScaling::FitToPage | PageScaling::PreserveProportions => 0,
+        PageScaling::FillPage => 1,
+    }
+}
+
+fn index_to_scaling(i: i32) -> PageScaling {
+    if i == 1 {
+        PageScaling::FillPage
+    } else {
+        PageScaling::FitToPage
+    }
+}
+
+fn scaling_label(s: PageScaling) -> &'static str {
+    match s {
+        PageScaling::FitToPage | PageScaling::PreserveProportions => "Fit",
+        PageScaling::FillPage => "Fill",
     }
 }
 
@@ -1102,13 +1348,5 @@ fn orientation_label(o: PageOrientation) -> &'static str {
         PageOrientation::Portrait => "Portrait",
         PageOrientation::Landscape => "Landscape",
         PageOrientation::Auto => "Auto",
-    }
-}
-
-fn quality_label(q: QualityPreset) -> &'static str {
-    match q {
-        QualityPreset::Low => "Low",
-        QualityPreset::Medium => "Medium",
-        QualityPreset::High => "High",
     }
 }
