@@ -288,6 +288,7 @@ fn test_pdf_generation_metadata_and_empty_error() {
         orientation_override: None,
         scaling_override: None,
         quality_override: None,
+        no_compression: false,
     };
     assert!(export_document_to_pdf(&empty_doc, &empty_opts, |_, _| {}).is_err());
 
@@ -324,6 +325,7 @@ fn test_pdf_generation_metadata_and_empty_error() {
         orientation_override: Some(PageOrientation::Portrait),
         scaling_override: Some(PageScaling::FitToPage),
         quality_override: Some(QualityPreset::Medium),
+        no_compression: false,
     };
 
     let result = export_document_to_pdf(&doc, &opts, |done, total| {

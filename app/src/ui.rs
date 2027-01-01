@@ -60,7 +60,7 @@ pub struct AppController {
     pub selected_pdfs_batch: HashSet<String>,
     /// When set, the next captured image replaces this page index instead of appending.
     pub retake_page_idx: Option<usize>,
-    /// Export compression level: 0=Low (best clarity), 1=Medium (balanced), 2=High (smallest PDF).
+    /// Export compression level: 0=None (full res Q100), 1=Low, 2=Medium, 3=High (smallest).
     pub export_compression: i32,
 }
 
@@ -81,7 +81,7 @@ impl AppController {
             selected_pages_batch: HashSet::new(),
             selected_pdfs_batch: HashSet::new(),
             retake_page_idx: None,
-            export_compression: 1,
+            export_compression: 2,
         }
     }
 
@@ -93,9 +93,7 @@ impl AppController {
             return;
         }
         let doc = self.document.clone();
-        let preset = compression_to_preset(self.export_compression);
-        let max_edge = preset.max_long_edge();
-        let jpeg_q = preset.jpeg_quality();
+        let compression = self.export_compression;
         let weak = ui.as_weak();
         ui.set_estimating_pdf_size(true);
         ui.set_estimated_pdf_size("Calculating...".into());
@@ -112,7 +110,15 @@ impl AppController {
                 if let Some(page) = doc.pages.get(idx) {
                     if let Ok(orig) = load_image(&page.original_path) {
                         if let Ok(proc_img) = process_page_image(&orig, &page.config) {
-                            let scaled = downscale_if_needed(&proc_img, max_edge);
+                            let (scaled, jpeg_q) = if compression == 0 {
+                                (proc_img, 100u8)
+                            } else {
+                                let preset = compression_to_preset(compression);
+                                (
+                                    downscale_if_needed(&proc_img, preset.max_long_edge()),
+                                    preset.jpeg_quality(),
+                                )
+                            };
                             if let Ok(bytes) = encode_jpeg_bytes(&scaled, jpeg_q) {
                                 sampled_bytes += bytes.len() as u64;
                                 actual_samples += 1;
@@ -315,7 +321,10 @@ impl AppController {
                 ui.set_editor_est_size(format_file_size(bytes.len() as u64).into());
             }
 
-            ui.set_current_page_label(format!("Page {}", idx + 1).into());
+            let total_pages = self.document.page_count();
+            ui.set_current_page_label(
+                format!("Page {} / {}", idx + 1, total_pages).into(),
+            );
             ui.set_selected_filter(filter_to_index(page.config.filter));
             ui.set_selected_paper(paper_to_index(page.config.paper_size));
             ui.set_selected_orientation(orientation_to_index(page.config.orientation));
@@ -945,6 +954,51 @@ pub fn bind_ui_callbacks(
         });
     }
 
+    // Swipe / tap Previous & Next Page directly inside Editor
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_editor_prev_page(move || {
+            let mut st = state.borrow_mut();
+            let total = st.document.page_count();
+            if total <= 1 {
+                return;
+            }
+            let cur = st.active_page_idx.unwrap_or(0);
+            let prev = if cur > 0 { cur - 1 } else { total - 1 };
+            st.active_page_idx = Some(prev);
+            if let Some(quad) = st.document.pages.get(prev).map(|p| p.config.crop_quad) {
+                st.crop_history = Some(CropHistory::new(quad));
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, format!("Page {} / {total}", prev + 1));
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_editor_next_page(move || {
+            let mut st = state.borrow_mut();
+            let total = st.document.page_count();
+            if total <= 1 {
+                return;
+            }
+            let cur = st.active_page_idx.unwrap_or(0);
+            let next = if cur + 1 < total { cur + 1 } else { 0 };
+            st.active_page_idx = Some(next);
+            if let Some(quad) = st.document.pages.get(next).map(|p| p.config.crop_quad) {
+                st.crop_history = Some(CropHistory::new(quad));
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+                show_toast(&ui, format!("Page {} / {total}", next + 1));
+            }
+        });
+    }
     // Page Manager callbacks
     {
         let state = Rc::clone(&state);
@@ -1118,13 +1172,13 @@ pub fn bind_ui_callbacks(
         });
     }
 
-    // Export compression level (0=Low, 1=Medium, 2=High) & live estimate trigger
+    // Export compression level (0=None/Full Res, 1=Low, 2=Medium, 3=High) & live estimate trigger
     {
         let state = Rc::clone(&state);
         let weak = ui.as_weak();
         ui.on_set_export_compression(move |level| {
             let mut st = state.borrow_mut();
-            st.export_compression = level.clamp(0, 2);
+            st.export_compression = level.clamp(0, 3);
             if let Some(ui) = weak.upgrade() {
                 ui.set_export_compression(st.export_compression);
                 st.refresh_export_estimate(&ui);
@@ -1174,7 +1228,12 @@ pub fn bind_ui_callbacks(
                 paper_size_override: None,
                 orientation_override: None,
                 scaling_override: None,
-                quality_override: Some(compression_to_preset(compression)),
+                quality_override: if compression == 0 {
+                    None
+                } else {
+                    Some(compression_to_preset(compression))
+                },
+                no_compression: compression == 0,
             };
             let weak_done = weak.clone();
             state.borrow().worker.submit(move || {
@@ -1493,9 +1552,9 @@ fn index_to_filter(i: i32) -> FilterKind {
 
 fn compression_to_preset(level: i32) -> QualityPreset {
     match level {
-        0 => QualityPreset::High,   // Low compression -> best clarity
-        2 => QualityPreset::Low,    // High compression -> smallest PDF
-        _ => QualityPreset::Medium, // Medium compression -> balanced
+        1 => QualityPreset::High,   // Low compression -> best clarity (2480px / Q92)
+        3 => QualityPreset::Low,    // High compression -> smallest PDF (1240px / Q60)
+        _ => QualityPreset::Medium, // Medium compression -> balanced (1754px / Q78)
     }
 }
 

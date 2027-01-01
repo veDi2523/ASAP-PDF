@@ -240,8 +240,8 @@ export component MainWindow inherits Window {
 
     // Export state
     in-out property <string> export-filename: "ASAP_Scan";
-    // 0=Low (best clarity), 1=Medium (balanced), 2=High (smallest PDF)
-    in-out property <int> export-compression: 1;
+    // 0=None (full res / Q100), 1=Low (best clarity), 2=Medium (balanced), 3=High (smallest PDF)
+    in-out property <int> export-compression: 2;
     in-out property <string> estimated-pdf-size: "0 B";
     in-out property <bool> estimating-pdf-size: false;
     in-out property <string> last-export-size: "";
@@ -280,6 +280,8 @@ export component MainWindow inherits Window {
     callback adjustments-changed(float, float, float, float);
     callback reset-adjustments-clicked();
     callback fine-rotate-step(float);
+    callback editor-prev-page();
+    callback editor-next-page();
     callback apply-layout-all-clicked();
     callback page-selected(int);
     callback page-retake(int);
@@ -949,18 +951,68 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Clean centered mode badge (bottom of stage so top toast never overlaps it!)
+                    // Horizontal swipe navigation (active outside Crop tab so it never fights corner dragging)
+                    if root.editor-tab != 0 && root.page-count > 1: TouchArea {
+                        property <length> start-x: 0px;
+                        property <length> start-y: 0px;
+                        width: 100%; height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                self.start-x = self.mouse-x;
+                                self.start-y = self.mouse-y;
+                            } else if (ev.kind == PointerEventKind.up) {
+                                if (abs(self.mouse-x - self.start-x) > 55px &&
+                                    abs(self.mouse-x - self.start-x) > abs(self.mouse-y - self.start-y) * 1.4) {
+                                    if (self.mouse-x < self.start-x) {
+                                        root.editor-next-page();
+                                    } else {
+                                        root.editor-prev-page();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Clean centered mode badge + prev/next page chevrons (bottom of stage)
                     if root.has-preview: Rectangle {
-                        x: (parent.width - self.width) / 2; y: parent.height - self.height - 8px; height: 24px;
-                        border-radius: 12px; background: #000000.with-alpha(0.62);
+                        x: (parent.width - self.width) / 2; y: parent.height - self.height - 8px; height: 28px;
+                        border-radius: 14px; background: #000000.with-alpha(0.68);
                         HorizontalLayout {
-                            padding-left: 10px; padding-right: 10px;
+                            padding-left: root.page-count > 1 ? 4px : 10px;
+                            padding-right: root.page-count > 1 ? 4px : 10px;
+                            spacing: 6px;
+                            if root.page-count > 1: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 22px; height: 22px; border-radius: 11px;
+                                    background: #FFFFFF.with-alpha(0.14);
+                                    TouchArea { clicked => { root.editor-prev-page(); } }
+                                    M3Icon {
+                                        name: "left"; size: 15px; tint: #FFFFFF;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                            }
                             Text {
                                 text: root.editor-tab == 0 ? "Drag corners to crop" :
                                       root.editor-tab == 4 ? root.editor-layout-label :
                                       root.current-page-label;
                                 color: #FFFFFF; font-size: 11px; font-weight: 600;
                                 vertical-alignment: center;
+                            }
+                            if root.page-count > 1: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 22px; height: 22px; border-radius: 11px;
+                                    background: #FFFFFF.with-alpha(0.14);
+                                    TouchArea { clicked => { root.editor-next-page(); } }
+                                    M3Icon {
+                                        name: "right"; size: 15px; tint: #FFFFFF;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1367,26 +1419,32 @@ export component MainWindow inherits Window {
                             padding: 16px; spacing: 10px;
                             Text { text: "Compression"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
                             HorizontalLayout {
-                                spacing: 8px;
+                                spacing: 6px;
                                 M3Chip {
-                                    label: "Low"; horizontal-stretch: 1;
+                                    label: "None"; horizontal-stretch: 1;
                                     active: root.export-compression == 0;
                                     clicked => { root.set-export-compression(0); }
                                 }
                                 M3Chip {
-                                    label: "Medium"; horizontal-stretch: 1;
+                                    label: "Low"; horizontal-stretch: 1;
                                     active: root.export-compression == 1;
                                     clicked => { root.set-export-compression(1); }
                                 }
                                 M3Chip {
-                                    label: "High"; horizontal-stretch: 1;
+                                    label: "Med"; horizontal-stretch: 1;
                                     active: root.export-compression == 2;
                                     clicked => { root.set-export-compression(2); }
                                 }
+                                M3Chip {
+                                    label: "High"; horizontal-stretch: 1;
+                                    active: root.export-compression == 3;
+                                    clicked => { root.set-export-compression(3); }
+                                }
                             }
                             Text {
-                                text: root.export-compression == 0 ? "Low compression • Best clarity (2480px / Q92)" :
-                                      root.export-compression == 1 ? "Medium compression • Balanced (1754px / Q78)" :
+                                text: root.export-compression == 0 ? "No compression • Full resolution (Q100)" :
+                                      root.export-compression == 1 ? "Low compression • Best clarity (2480px / Q92)" :
+                                      root.export-compression == 2 ? "Medium compression • Balanced (1754px / Q78)" :
                                       "High compression • Smallest file (1240px / Q60)";
                                 color: Theme.secondary-text; font-size: 12px;
                             }
@@ -1522,7 +1580,7 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 16px; spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.8 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.9 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }

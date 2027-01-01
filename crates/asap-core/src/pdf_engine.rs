@@ -41,6 +41,9 @@ pub struct PdfExportOptions {
     pub orientation_override: Option<PageOrientation>,
     pub scaling_override: Option<PageScaling>,
     pub quality_override: Option<QualityPreset>,
+    /// When `true`, skips downscaling and encodes at full native resolution (Q100).
+    #[serde(default)]
+    pub no_compression: bool,
 }
 
 /// Result returned after successfully exporting a PDF.
@@ -145,17 +148,19 @@ fn embed_page(
         cfg.quality = q;
     }
 
-    let max_edge = if options.quality_override.is_some() {
-        cfg.quality.max_long_edge()
+    let (export_img, jpeg_q) = if options.no_compression {
+        (processed, 100u8)
+    } else if options.quality_override.is_some() {
+        (
+            downscale_if_needed(&processed, cfg.quality.max_long_edge()),
+            cfg.quality.jpeg_quality(),
+        )
     } else {
-        cfg.effective_max_edge_px()
+        (
+            downscale_if_needed(&processed, cfg.effective_max_edge_px()),
+            cfg.effective_jpeg_quality(),
+        )
     };
-    let jpeg_q = if options.quality_override.is_some() {
-        cfg.quality.jpeg_quality()
-    } else {
-        cfg.effective_jpeg_quality()
-    };
-    let export_img = downscale_if_needed(&processed, max_edge);
     let jpeg_bytes = encode_jpeg_bytes(&export_img, jpeg_q)?;
     let layout = cfg.resolve_layout(export_img.width(), export_img.height())?;
 
