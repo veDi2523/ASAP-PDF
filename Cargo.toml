@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/asap-core",
+    "app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["ASAP-PDF Contributors"]
+
+[workspace.dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+imageproc = { version = "0.25", default-features = false }
+lopdf = "0.35"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+log = "0.4"

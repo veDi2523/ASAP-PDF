@@ -1,0 +1,795 @@
+//! Binds the Slint Material You UI to `asap-core` state and background workers.
+
+use crate::camera::CameraController;
+use crate::{AccentPresetItem, MainWindow, PageSummary, SavedPdfSummary, Theme};
+use asap_core::crop::CropHistory;
+use asap_core::document_detection::detect_document;
+use asap_core::filters::FilterKind;
+use asap_core::image_processing::{downscale_if_needed, load_image, QualityPreset};
+use asap_core::page_manager::{Document, DocumentPage, PageConfig, PageOrientation, PaperSize};
+use asap_core::pdf_engine::{export_document_to_pdf, PdfExportOptions, PdfMetadata};
+use asap_core::settings::AppSettings;
+use asap_core::storage::{format_file_size, StorageManager};
+use asap_core::straighten::estimate_skew_angle;
+use asap_core::theme::{ColorPalette, Rgb, ThemeMode, ACCENT_PRESETS};
+use asap_core::worker::BackgroundWorker;
+use asap_core::process_page_image;
+use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+/// Central application state held on the UI thread.
+pub struct AppController {
+    pub storage: StorageManager,
+    pub settings: AppSettings,
+    pub document: Document,
+    pub active_page_idx: Option<usize>,
+    pub crop_history: Option<CropHistory>,
+    pub camera: CameraController,
+    pub system_is_dark: bool,
+    pub worker: BackgroundWorker,
+}
+
+impl AppController {
+    pub fn new(data_dir: PathBuf, system_is_dark: bool) -> Self {
+        let storage = StorageManager::new(data_dir).expect("failed to initialize app storage");
+        let settings = AppSettings::load_from_file(&storage.settings_path()).unwrap_or_default();
+        Self {
+            storage,
+            settings,
+            document: Document::new("ASAP_Scan"),
+            active_page_idx: None,
+            crop_history: None,
+            camera: CameraController::new(),
+            system_is_dark,
+            worker: BackgroundWorker::new(),
+        }
+    }
+
+    pub fn save_settings(&self) {
+        if let Err(err) = self.settings.save_to_file(&self.storage.settings_path()) {
+            log::error!("Failed to save settings: {err}");
+        }
+    }
+
+    /// Imports an image file into the active document, optionally running auto-crop detection.
+    pub fn import_image_path(&mut self, ui: &MainWindow, path: PathBuf) {
+        match load_image(&path) {
+            Ok(img) => {
+                let mut config = PageConfig {
+                    quality: self.settings.scanning.default_quality,
+                    filter: self.settings.scanning.default_filter,
+                    paper_size: self.settings.pdf.default_paper_size,
+                    orientation: self.settings.pdf.default_orientation,
+                    ..Default::default()
+                };
+                if self.settings.scanning.auto_crop {
+                    let det = detect_document(&img);
+                    config.crop_quad = det.quad;
+                    ui.set_det_confidence(det.confidence);
+                    ui.set_tl_x(det.quad.top_left.x);
+                    ui.set_tl_y(det.quad.top_left.y);
+                    ui.set_tr_x(det.quad.top_right.x);
+                    ui.set_tr_y(det.quad.top_right.y);
+                    ui.set_br_x(det.quad.bottom_right.x);
+                    ui.set_br_y(det.quad.bottom_right.y);
+                    ui.set_bl_x(det.quad.bottom_left.x);
+                    ui.set_bl_y(det.quad.bottom_left.y);
+                }
+                let page = DocumentPage::new(path, config);
+                let crop_quad = page.config.crop_quad;
+                self.document.add_page(page);
+                self.active_page_idx = Some(self.document.page_count() - 1);
+                self.crop_history = Some(CropHistory::new(crop_quad));
+                self.refresh_preview(ui);
+                self.refresh_page_list(ui);
+                ui.set_status_message("Page added".into());
+            }
+            Err(err) => {
+                ui.set_status_message(format!("Import failed: {err}").into());
+            }
+        }
+    }
+
+    pub fn refresh_preview(&self, ui: &MainWindow) {
+        let Some(idx) = self.active_page_idx else {
+            ui.set_has_preview(false);
+            return;
+        };
+        let Some(page) = self.document.pages.get(idx) else {
+            ui.set_has_preview(false);
+            return;
+        };
+        let Ok(original) = load_image(&page.original_path) else {
+            ui.set_has_preview(false);
+            return;
+        };
+        // Downscale before processing for snappy near-real-time editor preview.
+        let small = downscale_if_needed(&original, 720);
+        if let Ok(processed) = process_page_image(&small, &page.config) {
+            let rgba = processed.to_rgba8();
+            let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(rgba.width(), rgba.height());
+            buffer.make_mut_bytes().copy_from_slice(rgba.as_raw());
+            ui.set_preview_image(Image::from_rgba8(buffer));
+            ui.set_has_preview(true);
+            ui.set_current_page_label(format!("Page {}", idx + 1).into());
+            ui.set_selected_filter(filter_to_index(page.config.filter));
+            ui.set_selected_quality(quality_to_index(page.config.quality));
+            ui.set_selected_paper(paper_to_index(page.config.paper_size));
+            ui.set_selected_orientation(orientation_to_index(page.config.orientation));
+        }
+        if let Some(hist) = &self.crop_history {
+            ui.set_can_undo_crop(hist.can_undo());
+            ui.set_can_redo_crop(hist.can_redo());
+        }
+    }
+
+    pub fn refresh_page_list(&self, ui: &MainWindow) {
+        ui.set_page_count(self.document.page_count() as i32);
+        let items: Vec<PageSummary> = self
+            .document
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| PageSummary {
+                id: p.id.clone().into(),
+                index: i as i32,
+                label: p
+                    .original_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("scan_{i}.jpg"))
+                    .into(),
+                filter: p.config.filter.label().into(),
+                paper: p.config.paper_size.label().into(),
+                selected: self.document.selected_ids().contains(&p.id),
+            })
+            .collect();
+        ui.set_pages(ModelRc::new(VecModel::from(items)));
+    }
+
+    pub fn refresh_saved_pdfs(&self, ui: &MainWindow) {
+        let pdfs = self.storage.list_saved_pdfs().unwrap_or_default();
+        let items: Vec<SavedPdfSummary> = pdfs
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "scan.pdf".to_string());
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                SavedPdfSummary {
+                    name: name.into(),
+                    size_label: format_file_size(size).into(),
+                    path: path.to_string_lossy().into_owned().into(),
+                }
+            })
+            .collect();
+        ui.set_saved_pdfs(ModelRc::new(VecModel::from(items)));
+    }
+
+    pub fn refresh_storage_summary(&self, ui: &MainWindow) {
+        match self.storage.calculate_usage() {
+            Ok(usage) => {
+                ui.set_storage_summary(
+                    format!(
+                        "Total: {} (PDFs: {}, Originals: {}, Temp: {})",
+                        format_file_size(usage.total_bytes()),
+                        format_file_size(usage.pdfs_bytes),
+                        format_file_size(usage.originals_bytes),
+                        format_file_size(usage.temp_bytes),
+                    )
+                    .into(),
+                );
+            }
+            Err(err) => ui.set_storage_summary(format!("Storage error: {err}").into()),
+        }
+    }
+}
+
+/// Pushes the active semantic Material 3 palette into the Slint global `Theme`.
+pub fn apply_theme_to_ui(ui: &MainWindow, settings: &AppSettings, system_is_dark: bool) {
+    let palette: &ColorPalette = settings.theme.active_palette(system_is_dark);
+    let is_dark = settings.theme.is_dark(system_is_dark);
+    let theme = ui.global::<Theme>();
+    theme.set_primary(to_slint_color(palette.primary));
+    theme.set_on_primary(to_slint_color(palette.on_primary));
+    theme.set_primary_container(to_slint_color(palette.primary_container));
+    theme.set_on_primary_container(to_slint_color(palette.on_primary_container));
+    theme.set_secondary(to_slint_color(palette.secondary));
+    theme.set_background(to_slint_color(palette.background));
+    theme.set_on_background(to_slint_color(palette.on_background));
+    theme.set_surface(to_slint_color(palette.surface));
+    theme.set_on_surface(to_slint_color(palette.on_surface));
+    theme.set_surface_variant(to_slint_color(palette.surface_variant));
+    theme.set_card(to_slint_color(palette.card));
+    theme.set_secondary_text(to_slint_color(palette.secondary_text));
+    theme.set_icon(to_slint_color(palette.icon));
+    theme.set_outline(to_slint_color(palette.outline));
+    theme.set_error(to_slint_color(palette.error));
+    theme.set_is_dark(is_dark);
+    theme.set_accent_hex(settings.theme.accent_hex.clone().into());
+
+    ui.set_theme_mode(match settings.theme.mode {
+        ThemeMode::Light => 0,
+        ThemeMode::Dark => 1,
+        ThemeMode::System => 2,
+    });
+    ui.set_accent_hex_input(settings.theme.accent_hex.clone().into());
+    ui.set_auto_crop(settings.scanning.auto_crop);
+    ui.set_auto_capture(settings.scanning.auto_capture);
+}
+
+/// Wires all Slint callbacks to the `AppController`.
+pub fn bind_ui_callbacks(
+    ui: &MainWindow,
+    state: Rc<RefCell<AppController>>,
+    on_request_camera: impl Fn() + 'static,
+    on_pick_gallery: impl Fn() + 'static,
+    on_open_pdf: impl Fn(&str) + 'static,
+    on_share_pdf: impl Fn(&str) + 'static,
+) {
+    // Populate 9 Material You accent presets
+    let presets: Vec<AccentPresetItem> = ACCENT_PRESETS
+        .iter()
+        .filter_map(|p| {
+            let rgb = Rgb::from_hex(p.hex).ok()?;
+            Some(AccentPresetItem {
+                name: p.name.into(),
+                hex: p.hex.into(),
+                col: to_slint_color(rgb),
+            })
+        })
+        .collect();
+    ui.set_accent_presets(ModelRc::new(VecModel::from(presets)));
+
+    {
+        let s = state.borrow();
+        apply_theme_to_ui(ui, &s.settings, s.system_is_dark);
+        s.refresh_saved_pdfs(ui);
+        s.refresh_storage_summary(ui);
+        ui.set_camera_status(s.camera.status_label().into());
+    }
+
+    // New Scan / Camera
+    {
+        let weak = ui.as_weak();
+        ui.on_new_scan_clicked(move || {
+            on_request_camera();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_camera_status("Camera ready".into());
+            }
+        });
+    }
+
+    // Gallery Import
+    {
+        ui.on_import_gallery_clicked(move || {
+            on_pick_gallery();
+        });
+    }
+
+    // Flash / Camera Switch / Toggles
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_toggle_flash_clicked(move || {
+            let flash = state.borrow_mut().camera.toggle_flash();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_flash_on(flash);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_switch_camera_clicked(move || {
+            let facing = state.borrow_mut().camera.switch_camera();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_using_front_camera(facing == crate::camera::CameraFacing::Front);
+                ui.set_flash_on(state.borrow().camera.flash_on());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        ui.on_toggle_auto_crop(move |val| {
+            let mut st = state.borrow_mut();
+            st.settings.scanning.auto_crop = val;
+            st.save_settings();
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        ui.on_toggle_auto_capture(move |val| {
+            let mut st = state.borrow_mut();
+            st.settings.scanning.auto_capture = val;
+            st.save_settings();
+        });
+    }
+
+    // Capture placeholder (triggers OS bridge / Camera2 NDK frame capture)
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_capture_clicked(move || {
+            let mut st = state.borrow_mut();
+            match st.camera.begin_capture() {
+                Ok(()) => {
+                    st.camera.end_capture();
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_camera_status("Ready for capture".into());
+                        ui.set_status_message("Connect Camera2 surface on Pixel 8 or use Gallery".into());
+                    }
+                }
+                Err(err) => {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_status_message(format!("{err}").into());
+                    }
+                }
+            }
+        });
+    }
+
+    // Editor: Filter / Quality / Paper / Orientation
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_select_filter(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.filter = index_to_filter(idx);
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_select_quality(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.quality = index_to_quality(idx);
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_select_paper(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.paper_size = index_to_paper(idx);
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        ui.on_select_orientation(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.orientation = index_to_orientation(idx);
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_rotate_90_clicked(move || {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.quarter_turns = (page.config.quarter_turns + 1) % 4;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_auto_deskew_clicked(move || {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    if let Ok(img) = load_image(&page.original_path) {
+                        let angle = estimate_skew_angle(&img);
+                        page.config.fine_rotation_deg = angle;
+                    }
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                ui.set_status_message("Auto-alignment applied".into());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_reset_rotation_clicked(move || {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.quarter_turns = 0;
+                    page.config.fine_rotation_deg = 0.0;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_reset_crop_clicked(move || {
+            let mut st = state.borrow_mut();
+            if let Some(hist) = &mut st.crop_history {
+                hist.reset_to_auto();
+                let quad = hist.current();
+                if let Some(active) = st.active_page_idx {
+                    if let Some(page) = st.document.pages.get_mut(active) {
+                        page.config.crop_quad = quad;
+                    }
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_undo_crop_clicked(move || {
+            let mut st = state.borrow_mut();
+            let quad = st.crop_history.as_mut().and_then(|h| h.undo());
+            if let (Some(quad), Some(active)) = (quad, st.active_page_idx) {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.crop_quad = quad;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_redo_crop_clicked(move || {
+            let mut st = state.borrow_mut();
+            let quad = st.crop_history.as_mut().and_then(|h| h.redo());
+            if let (Some(quad), Some(active)) = (quad, st.active_page_idx) {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.crop_quad = quad;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_apply_layout_all_clicked(move || {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(cfg) = st.document.pages.get(active).map(|p| p.config.clone()) {
+                    st.document.apply_layout_to_all(
+                        cfg.paper_size,
+                        cfg.orientation,
+                        cfg.scaling,
+                        cfg.quality,
+                    );
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+                ui.set_status_message("Layout applied to all pages".into());
+            }
+        });
+    }
+
+    // Page Manager callbacks
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_page_selected(move |idx| {
+            let mut st = state.borrow_mut();
+            st.active_page_idx = Some(idx.max(0) as usize);
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_page_delete(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(id) = st.document.pages.get(idx as usize).map(|p| p.id.clone()) {
+                let _ = st.document.delete_page(&id);
+                st.active_page_idx = if st.document.pages.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_page_duplicate(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(id) = st.document.pages.get(idx as usize).map(|p| p.id.clone()) {
+                let _ = st.document.duplicate_page(&id);
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_page_move_up(move |idx| {
+            let mut st = state.borrow_mut();
+            let i = idx as usize;
+            if i > 0 {
+                st.document.reorder_page(i, i - 1);
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_page_move_down(move |idx| {
+            let mut st = state.borrow_mut();
+            let i = idx as usize;
+            if i + 1 < st.document.page_count() {
+                st.document.reorder_page(i, i + 1);
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_page_list(&ui);
+            }
+        });
+    }
+
+    // Export PDF (runs on background worker)
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_export_pdf_clicked(move |filename| {
+            let (doc, out_path, title) = {
+                let st = state.borrow();
+                let name = filename.to_string();
+                let path = st.storage.pdf_path(&name);
+                (st.document.clone(), path, name)
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.set_is_busy(true);
+                ui.set_status_message("Generating PDF...".into());
+            }
+            let opts = PdfExportOptions {
+                output_path: out_path,
+                metadata: PdfMetadata {
+                    title,
+                    ..Default::default()
+                },
+                paper_size_override: None,
+                orientation_override: None,
+                scaling_override: None,
+                quality_override: None,
+            };
+            let weak_done = weak.clone();
+            state.borrow().worker.submit(move || {
+                let res = export_document_to_pdf(&doc, &opts, |_done, _total| {});
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak_done.upgrade() {
+                        ui.set_is_busy(false);
+                        match res {
+                            Ok(info) => {
+                                let size_str = format_file_size(info.file_size_bytes);
+                                ui.set_last_export_size(size_str.clone().into());
+                                ui.set_last_export_path(
+                                    info.output_path.to_string_lossy().into_owned().into(),
+                                );
+                                ui.set_status_message(
+                                    format!("Saved PDF ({size_str})").into(),
+                                );
+                            }
+                            Err(err) => {
+                                ui.set_status_message(format!("Export error: {err}").into());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        ui.on_open_pdf_clicked(move |path| on_open_pdf(path.as_str()));
+    }
+    {
+        ui.on_share_pdf_clicked(move |path| on_share_pdf(path.as_str()));
+    }
+
+    // Theme & Accent colour callbacks
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_set_theme_mode(move |mode_idx| {
+            let mut st = state.borrow_mut();
+            let mode = match mode_idx {
+                0 => ThemeMode::Light,
+                1 => ThemeMode::Dark,
+                _ => ThemeMode::System,
+            };
+            st.settings.set_theme_mode(mode);
+            st.save_settings();
+            if let Some(ui) = weak.upgrade() {
+                apply_theme_to_ui(&ui, &st.settings, st.system_is_dark);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_set_accent_hex(move |hex| {
+            let mut st = state.borrow_mut();
+            match st.settings.set_accent_hex(hex.as_str()) {
+                Ok(()) => {
+                    st.save_settings();
+                    if let Some(ui) = weak.upgrade() {
+                        apply_theme_to_ui(&ui, &st.settings, st.system_is_dark);
+                        ui.set_status_message("Accent colour updated".into());
+                    }
+                }
+                Err(err) => {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_status_message(format!("{err}").into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_reset_accent_clicked(move || {
+            let mut st = state.borrow_mut();
+            st.settings.theme.reset_accent();
+            st.save_settings();
+            if let Some(ui) = weak.upgrade() {
+                apply_theme_to_ui(&ui, &st.settings, st.system_is_dark);
+                ui.set_status_message("Accent colour reset to default Blue".into());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_cleanup_temp_clicked(move || {
+            let st = state.borrow();
+            let msg = match st.storage.cleanup_temp() {
+                Ok(freed) => format!("Cleaned {} of temporary files", format_file_size(freed)),
+                Err(err) => format!("Cleanup failed: {err}"),
+            };
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_storage_summary(&ui);
+                ui.set_status_message(msg.into());
+            }
+        });
+    }
+}
+
+fn to_slint_color(c: Rgb) -> Color {
+    Color::from_rgb_u8(c.r, c.g, c.b)
+}
+
+fn filter_to_index(f: FilterKind) -> i32 {
+    match f {
+        FilterKind::OriginalColor => 0,
+        FilterKind::AutoColor => 1,
+        FilterKind::Grayscale => 2,
+        FilterKind::BlackAndWhite => 3,
+        FilterKind::Whiteboard => 4,
+    }
+}
+
+fn index_to_filter(i: i32) -> FilterKind {
+    match i {
+        0 => FilterKind::OriginalColor,
+        2 => FilterKind::Grayscale,
+        3 => FilterKind::BlackAndWhite,
+        4 => FilterKind::Whiteboard,
+        _ => FilterKind::AutoColor,
+    }
+}
+
+fn quality_to_index(q: QualityPreset) -> i32 {
+    match q {
+        QualityPreset::Low => 0,
+        QualityPreset::Medium => 1,
+        QualityPreset::High => 2,
+    }
+}
+
+fn index_to_quality(i: i32) -> QualityPreset {
+    match i {
+        0 => QualityPreset::Low,
+        1 => QualityPreset::Medium,
+        _ => QualityPreset::High,
+    }
+}
+
+fn paper_to_index(p: PaperSize) -> i32 {
+    match p {
+        PaperSize::Original => 0,
+        PaperSize::A3 => 1,
+        PaperSize::A4 => 2,
+        PaperSize::A5 => 3,
+        PaperSize::Letter => 4,
+        PaperSize::Legal => 5,
+        PaperSize::Custom { .. } => 6,
+    }
+}
+
+fn index_to_paper(i: i32) -> PaperSize {
+    match i {
+        0 => PaperSize::Original,
+        1 => PaperSize::A3,
+        3 => PaperSize::A5,
+        4 => PaperSize::Letter,
+        5 => PaperSize::Legal,
+        _ => PaperSize::A4,
+    }
+}
+
+fn orientation_to_index(o: PageOrientation) -> i32 {
+    match o {
+        PageOrientation::Portrait => 0,
+        PageOrientation::Landscape => 1,
+        PageOrientation::Auto => 2,
+    }
+}
+
+fn index_to_orientation(i: i32) -> PageOrientation {
+    match i {
+        0 => PageOrientation::Portrait,
+        1 => PageOrientation::Landscape,
+        _ => PageOrientation::Auto,
+    }
+}

@@ -1,0 +1,182 @@
+import { Theme } from "theme.slint";
+
+export component M3Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: Theme.outline.with-alpha(0.35);
+    @children
+}
+
+export component M3FilledButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: 48px;
+    min-width: 96px;
+    border-radius: 24px;
+    background: !enabled ? Theme.surface-variant :
+        touch.pressed ? Theme.primary.darker(0.15) :
+        Theme.primary;
+    opacity: enabled ? 1.0 : 0.6;
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.text;
+        color: root.enabled ? Theme.on-primary : Theme.secondary-text;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component M3OutlinedButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    callback clicked;
+
+    height: 44px;
+    min-width: 72px;
+    border-radius: 22px;
+    background: selected ? Theme.primary-container :
+        touch.pressed ? Theme.surface-variant :
+        transparent;
+    border-width: 1.5px;
+    border-color: selected ? Theme.primary : Theme.outline;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.text;
+        color: selected ? Theme.on-primary-container : Theme.on-surface;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component M3Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 36px;
+    min-width: 64px;
+    border-radius: 18px;
+    background: active ? Theme.primary-container : Theme.surface;
+    border-width: 1px;
+    border-color: active ? Theme.primary : Theme.outline.with-alpha(0.6);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: active ? Theme.on-primary-container : Theme.on-surface;
+            font-size: 12px;
+            font-weight: active ? 700 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component M3Switch inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 48px;
+    background: transparent;
+
+    HorizontalLayout {
+        alignment: space-between;
+        spacing: 12px;
+        Text {
+            text: root.label;
+            color: Theme.on-surface;
+            font-size: 15px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Rectangle {
+            width: 52px;
+            height: 30px;
+            border-radius: 15px;
+            background: root.checked ? Theme.primary : Theme.surface-variant;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.primary : Theme.outline;
+            y: (parent.height - self.height) / 2;
+
+            Rectangle {
+                width: root.checked ? 22px : 18px;
+                height: root.checked ? 22px : 18px;
+                border-radius: self.width / 2;
+                x: root.checked ? parent.width - self.width - 4px : 5px;
+                y: (parent.height - self.height) / 2;
+                background: root.checked ? Theme.on-primary : Theme.secondary-text;
+                animate x { duration: 140ms; easing: ease-out; }
+            }
+
+            TouchArea {
+                clicked => {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+            }
+        }
+    }
+}
+
+export component M3NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> active: false;
+    callback clicked;
+
+    background: transparent;
+    horizontal-stretch: 1;
+
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        Rectangle {
+            width: 56px;
+            height: 30px;
+            border-radius: 15px;
+            background: active ? Theme.primary-container : transparent;
+            x: (parent.width - self.width) / 2;
+            Text {
+                text: root.glyph;
+                color: active ? Theme.on-primary-container : Theme.icon;
+                font-size: 16px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.label;
+            color: active ? Theme.primary : Theme.secondary-text;
+            font-size: 11px;
+            font-weight: active ? 700 : 500;
+            horizontal-alignment: center;
+        }
+    }
+}

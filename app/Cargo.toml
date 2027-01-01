@@ -1,0 +1,33 @@
+[package]
+name = "asap-pdf-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "asap_pdf_app"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+asap-core = { path = "../crates/asap-core" }
+image.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slint = { version = "1.19.1", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "backend-android-activity-06",
+    "renderer-skia",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = "0.6"
+android_logger = "0.15"
+jni = "0.21"
+ndk = { version = "0.9", features = ["api-level-29", "media", "nativewindow"] }
+ndk-sys = "0.6"
+
+[build-dependencies]
+slint-build = "1.19.1"

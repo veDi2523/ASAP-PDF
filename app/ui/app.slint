@@ -1,0 +1,728 @@
+import { Theme } from "theme.slint";
+import { M3Card, M3FilledButton, M3OutlinedButton, M3Chip, M3Switch, M3NavItem } from "components.slint";
+export { Theme }
+
+export struct PageSummary {
+    id: string,
+    index: int,
+    label: string,
+    filter: string,
+    paper: string,
+    selected: bool,
+}
+
+export struct SavedPdfSummary {
+    name: string,
+    size-label: string,
+    path: string,
+}
+
+export struct AccentPresetItem {
+    name: string,
+    hex: string,
+    col: color,
+}
+
+export component MainWindow inherits Window {
+    title: "ASAP-PDF";
+    background: Theme.background;
+    default-font-size: 14px;
+
+    // Navigation: 0=Home, 1=Camera, 2=Editor, 3=Pages, 4=Export, 5=Settings
+    in-out property <int> active-screen: 0;
+    in-out property <string> status-message: "";
+    in-out property <bool> is-busy: false;
+
+    // Document & Camera state
+    in-out property <int> page-count: 0;
+    in-out property <string> current-page-label: "No page selected";
+    in-out property <image> preview-image;
+    in-out property <bool> has-preview: false;
+    in-out property <bool> flash-on: false;
+    in-out property <bool> auto-capture: false;
+    in-out property <bool> auto-crop: true;
+    in-out property <bool> using-front-camera: false;
+    in-out property <string> camera-status: "Ready";
+
+    // Detection overlay normalized corners (0..1)
+    in-out property <float> det-confidence: 0.0;
+    in-out property <float> tl-x: 0.1;
+    in-out property <float> tl-y: 0.1;
+    in-out property <float> tr-x: 0.9;
+    in-out property <float> tr-y: 0.1;
+    in-out property <float> br-x: 0.9;
+    in-out property <float> br-y: 0.9;
+    in-out property <float> bl-x: 0.1;
+    in-out property <float> bl-y: 0.9;
+
+    // Editor state
+    in-out property <int> selected-filter: 1; // 0=Orig, 1=Auto, 2=Gray, 3=B&W, 4=Whiteboard
+    in-out property <int> selected-quality: 2; // 0=Low, 1=Medium, 2=High
+    in-out property <int> selected-paper: 2; // 0=Orig, 1=A3, 2=A4, 3=A5, 4=Letter, 5=Legal, 6=Custom
+    in-out property <int> selected-orientation: 2; // 0=Portrait, 1=Landscape, 2=Auto
+    in-out property <float> brightness: 0.0;
+    in-out property <float> contrast: 1.0;
+    in-out property <float> sharpness: 0.15;
+    in-out property <float> threshold: 0.5;
+    in-out property <float> fine-rotation: 0.0;
+    in-out property <bool> can-undo-crop: false;
+    in-out property <bool> can-redo-crop: false;
+
+    // Export state
+    in-out property <string> export-filename: "ASAP_Scan";
+    in-out property <string> last-export-size: "";
+    in-out property <string> last-export-path: "";
+
+    // Settings state
+    in-out property <int> theme-mode: 2; // 0=Light, 1=Dark, 2=System
+    in-out property <string> accent-hex-input: "#2563EB";
+    in-out property <string> storage-summary: "0 B used";
+    in-out property <[PageSummary]> pages: [];
+    in-out property <[SavedPdfSummary]> saved-pdfs: [];
+    in-out property <[AccentPresetItem]> accent-presets: [];
+
+    // Callbacks into Rust controller
+    callback new-scan-clicked();
+    callback import-gallery-clicked();
+    callback capture-clicked();
+    callback toggle-flash-clicked();
+    callback switch-camera-clicked();
+    callback toggle-auto-capture(bool);
+    callback toggle-auto-crop(bool);
+    callback select-filter(int);
+    callback select-quality(int);
+    callback select-paper(int);
+    callback select-orientation(int);
+    callback rotate-90-clicked();
+    callback auto-deskew-clicked();
+    callback reset-rotation-clicked();
+    callback reset-crop-clicked();
+    callback undo-crop-clicked();
+    callback redo-crop-clicked();
+    callback apply-layout-all-clicked();
+    callback page-selected(int);
+    callback page-delete(int);
+    callback page-duplicate(int);
+    callback page-move-up(int);
+    callback page-move-down(int);
+    callback export-pdf-clicked(string);
+    callback share-pdf-clicked(string);
+    callback open-pdf-clicked(string);
+    callback set-theme-mode(int);
+    callback set-accent-hex(string);
+    callback reset-accent-clicked();
+    callback cleanup-temp-clicked();
+
+    VerticalLayout {
+        // Top App Bar
+        Rectangle {
+            height: 58px;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                alignment: space-between;
+
+                Text {
+                    text: root.active-screen == 0 ? "ASAP-PDF" :
+                          root.active-screen == 1 ? "Scan" :
+                          root.active-screen == 2 ? "Edit Page" :
+                          root.active-screen == 3 ? "Pages (" + root.page-count + ")" :
+                          root.active-screen == 4 ? "Export PDF" : "Settings";
+                    color: Theme.on-surface;
+                    font-size: 20px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    visible: root.page-count > 0 && root.active-screen != 4;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: Theme.primary-container;
+                    y: (parent.height - self.height) / 2;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: root.page-count + " pg";
+                            color: Theme.on-primary-container;
+                            font-size: 12px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main content area
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.background;
+
+            // === SCREEN 0: HOME ===
+            if root.active-screen == 0: Flickable {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 10px;
+                            Text {
+                                text: "Offline Document Scanner";
+                                color: Theme.on-surface;
+                                font-size: 18px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Scan, detect edges, straighten, enhance, and export crisp multi-page PDFs completely on-device.";
+                                color: Theme.secondary-text;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                padding-top: 6px;
+                                M3FilledButton {
+                                    text: "New Scan";
+                                    horizontal-stretch: 1;
+                                    clicked => {
+                                        root.active-screen = 1;
+                                        root.new-scan-clicked();
+                                    }
+                                }
+                                M3OutlinedButton {
+                                    text: "Import Gallery";
+                                    horizontal-stretch: 1;
+                                    clicked => { root.import-gallery-clicked(); }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Saved PDFs";
+                        color: Theme.on-background;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+
+                    if root.saved-pdfs.length == 0: M3Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            Text {
+                                text: "No saved PDFs yet. Tap New Scan or Import Gallery to create your first PDF.";
+                                color: Theme.secondary-text;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    for doc in root.saved-pdfs: M3Card {
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: doc.name;
+                                    color: Theme.on-surface;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: doc.size-label;
+                                    color: Theme.secondary-text;
+                                    font-size: 12px;
+                                }
+                            }
+                            M3OutlinedButton {
+                                text: "Open";
+                                clicked => { root.open-pdf-clicked(doc.path); }
+                            }
+                            M3OutlinedButton {
+                                text: "Share";
+                                clicked => { root.share-pdf-clicked(doc.path); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // === SCREEN 1: CAMERA ===
+            if root.active-screen == 1: VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 20px;
+                    background: #000000;
+                    clip: true;
+
+                    if root.has-preview: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.preview-image;
+                        image-fit: contain;
+                    }
+
+                    if !root.has-preview: VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Text {
+                            text: root.camera-status;
+                            color: #FFFFFF;
+                            font-size: 15px;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Tap shutter to capture or Import to select an image";
+                            color: #BDBDBD;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    // Document boundary overlay handles (accent coloured)
+                    Rectangle {
+                        x: root.tl-x * parent.width - 8px;
+                        y: root.tl-y * parent.height - 8px;
+                        width: 16px; height: 16px; border-radius: 8px;
+                        background: Theme.primary;
+                        visible: root.det-confidence > 0.1;
+                    }
+                    Rectangle {
+                        x: root.tr-x * parent.width - 8px;
+                        y: root.tr-y * parent.height - 8px;
+                        width: 16px; height: 16px; border-radius: 8px;
+                        background: Theme.primary;
+                        visible: root.det-confidence > 0.1;
+                    }
+                    Rectangle {
+                        x: root.br-x * parent.width - 8px;
+                        y: root.br-y * parent.height - 8px;
+                        width: 16px; height: 16px; border-radius: 8px;
+                        background: Theme.primary;
+                        visible: root.det-confidence > 0.1;
+                    }
+                    Rectangle {
+                        x: root.bl-x * parent.width - 8px;
+                        y: root.bl-y * parent.height - 8px;
+                        width: 16px; height: 16px; border-radius: 8px;
+                        background: Theme.primary;
+                        visible: root.det-confidence > 0.1;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+                    M3Chip {
+                        label: root.flash-on ? "Flash On" : "Flash Off";
+                        active: root.flash-on;
+                        clicked => { root.toggle-flash-clicked(); }
+                    }
+                    M3Chip {
+                        label: root.using-front-camera ? "Front" : "Rear";
+                        active: false;
+                        clicked => { root.switch-camera-clicked(); }
+                    }
+                    M3Chip {
+                        label: "Auto Crop";
+                        active: root.auto-crop;
+                        clicked => { root.toggle-auto-crop(!root.auto-crop); }
+                    }
+                    M3Chip {
+                        label: "Auto Cap";
+                        active: root.auto-capture;
+                        clicked => { root.toggle-auto-capture(!root.auto-capture); }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-around;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    M3OutlinedButton {
+                        text: "Gallery";
+                        clicked => { root.import-gallery-clicked(); }
+                    }
+                    Rectangle {
+                        width: 68px;
+                        height: 68px;
+                        border-radius: 34px;
+                        background: Theme.primary;
+                        border-width: 4px;
+                        border-color: Theme.primary-container;
+                        TouchArea {
+                            clicked => { root.capture-clicked(); }
+                        }
+                        Text {
+                            text: "●";
+                            color: Theme.on-primary;
+                            font-size: 24px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    M3OutlinedButton {
+                        text: "Done (" + root.page-count + ")";
+                        clicked => { root.active-screen = 3; }
+                    }
+                }
+            }
+
+            // === SCREEN 2: EDITOR ===
+            if root.active-screen == 2: Flickable {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    M3Card {
+                        height: 280px;
+                        clip: true;
+                        if root.has-preview: Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.preview-image;
+                            image-fit: contain;
+                        }
+                        if !root.has-preview: Text {
+                            text: "No page loaded — scan or import a page first.";
+                            color: Theme.secondary-text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text { text: "Filter"; color: Theme.on-background; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        M3Chip { label: "Original"; active: root.selected-filter == 0; clicked => { root.select-filter(0); } }
+                        M3Chip { label: "Auto"; active: root.selected-filter == 1; clicked => { root.select-filter(1); } }
+                        M3Chip { label: "Gray"; active: root.selected-filter == 2; clicked => { root.select-filter(2); } }
+                        M3Chip { label: "B&W"; active: root.selected-filter == 3; clicked => { root.select-filter(3); } }
+                        M3Chip { label: "Board"; active: root.selected-filter == 4; clicked => { root.select-filter(4); } }
+                    }
+
+                    Text { text: "Quality"; color: Theme.on-background; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        M3Chip { label: "Low"; active: root.selected-quality == 0; clicked => { root.select-quality(0); } }
+                        M3Chip { label: "Medium"; active: root.selected-quality == 1; clicked => { root.select-quality(1); } }
+                        M3Chip { label: "High"; active: root.selected-quality == 2; clicked => { root.select-quality(2); } }
+                    }
+
+                    Text { text: "Crop & Straighten"; color: Theme.on-background; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        M3OutlinedButton { text: "Rotate 90°"; clicked => { root.rotate-90-clicked(); } }
+                        M3OutlinedButton { text: "Auto Align"; clicked => { root.auto-deskew-clicked(); } }
+                        M3OutlinedButton { text: "Reset Crop"; clicked => { root.reset-crop-clicked(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        M3OutlinedButton { text: "Undo"; clicked => { root.undo-crop-clicked(); } }
+                        M3OutlinedButton { text: "Redo"; clicked => { root.redo-crop-clicked(); } }
+                        M3OutlinedButton { text: "Reset Rot"; clicked => { root.reset-rotation-clicked(); } }
+                    }
+
+                    Text { text: "Paper Size"; color: Theme.on-background; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        M3Chip { label: "Orig"; active: root.selected-paper == 0; clicked => { root.select-paper(0); } }
+                        M3Chip { label: "A3"; active: root.selected-paper == 1; clicked => { root.select-paper(1); } }
+                        M3Chip { label: "A4"; active: root.selected-paper == 2; clicked => { root.select-paper(2); } }
+                        M3Chip { label: "A5"; active: root.selected-paper == 3; clicked => { root.select-paper(3); } }
+                        M3Chip { label: "Letter"; active: root.selected-paper == 4; clicked => { root.select-paper(4); } }
+                        M3Chip { label: "Legal"; active: root.selected-paper == 5; clicked => { root.select-paper(5); } }
+                    }
+
+                    Text { text: "Orientation"; color: Theme.on-background; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        M3Chip { label: "Portrait"; active: root.selected-orientation == 0; clicked => { root.select-orientation(0); } }
+                        M3Chip { label: "Landscape"; active: root.selected-orientation == 1; clicked => { root.select-orientation(1); } }
+                        M3Chip { label: "Auto"; active: root.selected-orientation == 2; clicked => { root.select-orientation(2); } }
+                    }
+
+                    M3FilledButton {
+                        text: "Apply Layout to All Pages";
+                        clicked => { root.apply-layout-all-clicked(); }
+                    }
+                }
+            }
+
+            // === SCREEN 3: PAGE MANAGER ===
+            if root.active-screen == 3: Flickable {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        M3FilledButton {
+                            text: "+ Keep Scanning";
+                            horizontal-stretch: 1;
+                            clicked => { root.active-screen = 1; }
+                        }
+                        M3OutlinedButton {
+                            text: "Import Page";
+                            clicked => { root.import-gallery-clicked(); }
+                        }
+                    }
+
+                    if root.pages.length == 0: M3Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            Text {
+                                text: "No pages yet. Scan or import pages to build your document.";
+                                color: Theme.secondary-text;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    for p in root.pages: M3Card {
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Page " + (p.index + 1) + " — " + p.label;
+                                    color: Theme.on-surface;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: p.filter + " • " + p.paper;
+                                    color: Theme.secondary-text;
+                                    font-size: 12px;
+                                }
+                            }
+                            M3OutlinedButton { text: "Edit"; clicked => { root.page-selected(p.index); root.active-screen = 2; } }
+                            M3OutlinedButton { text: "↑"; min-width: 40px; clicked => { root.page-move-up(p.index); } }
+                            M3OutlinedButton { text: "↓"; min-width: 40px; clicked => { root.page-move-down(p.index); } }
+                            M3OutlinedButton { text: "Dup"; min-width: 48px; clicked => { root.page-duplicate(p.index); } }
+                            M3OutlinedButton { text: "Del"; min-width: 48px; clicked => { root.page-delete(p.index); } }
+                        }
+                    }
+                }
+            }
+
+            // === SCREEN 4: EXPORT ===
+            if root.active-screen == 4: Flickable {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "Filename"; color: Theme.on-surface; font-weight: 700; }
+                            Rectangle {
+                                height: 48px;
+                                border-radius: 12px;
+                                background: Theme.surface;
+                                border-width: 1px;
+                                border-color: Theme.outline;
+                                filename-input := TextInput {
+                                    text <=> root.export-filename;
+                                    color: Theme.on-surface;
+                                    font-size: 15px;
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: "Pages: " + root.page-count;
+                                color: Theme.secondary-text;
+                                font-size: 13px;
+                            }
+                        }
+                    }
+
+                    M3FilledButton {
+                        text: root.is-busy ? "Generating PDF..." : "Generate & Save PDF";
+                        enabled: root.page-count > 0 && !root.is-busy;
+                        clicked => { root.export-pdf-clicked(root.export-filename); }
+                    }
+
+                    if root.last-export-size != "": M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+                            Text {
+                                text: "PDF Ready (" + root.last-export-size + ")";
+                                color: Theme.primary;
+                                font-weight: 700;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                M3OutlinedButton {
+                                    text: "Open PDF";
+                                    horizontal-stretch: 1;
+                                    clicked => { root.open-pdf-clicked(root.last-export-path); }
+                                }
+                                M3FilledButton {
+                                    text: "Share PDF";
+                                    horizontal-stretch: 1;
+                                    clicked => { root.share-pdf-clicked(root.last-export-path); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // === SCREEN 5: SETTINGS ===
+            if root.active-screen == 5: Flickable {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "Appearance"; color: Theme.on-surface; font-weight: 700; font-size: 16px; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                M3Chip { label: "Light"; active: root.theme-mode == 0; clicked => { root.set-theme-mode(0); } }
+                                M3Chip { label: "Dark"; active: root.theme-mode == 1; clicked => { root.set-theme-mode(1); } }
+                                M3Chip { label: "System"; active: root.theme-mode == 2; clicked => { root.set-theme-mode(2); } }
+                            }
+                        }
+                    }
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "Accent Colour"; color: Theme.on-surface; font-weight: 700; font-size: 16px; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                for preset in root.accent-presets: Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: 15px;
+                                    background: preset.col;
+                                    border-width: root.accent-hex-input == preset.hex ? 3px : 1px;
+                                    border-color: root.accent-hex-input == preset.hex ? Theme.on-surface : Theme.outline;
+                                    TouchArea {
+                                        clicked => {
+                                            root.accent-hex-input = preset.hex;
+                                            root.set-accent-hex(preset.hex);
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    height: 44px;
+                                    horizontal-stretch: 1;
+                                    border-radius: 12px;
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.outline;
+                                    hex-input := TextInput {
+                                        text <=> root.accent-hex-input;
+                                        color: Theme.on-surface;
+                                        x: 12px;
+                                        width: parent.width - 24px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                M3FilledButton {
+                                    text: "Apply";
+                                    clicked => { root.set-accent-hex(root.accent-hex-input); }
+                                }
+                                M3OutlinedButton {
+                                    text: "Reset";
+                                    clicked => { root.reset-accent-clicked(); }
+                                }
+                            }
+                        }
+                    }
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 6px;
+                            Text { text: "Scanning Defaults"; color: Theme.on-surface; font-weight: 700; font-size: 16px; }
+                            M3Switch { label: "Automatic crop on capture"; checked <=> root.auto-crop; toggled(v) => { root.toggle-auto-crop(v); } }
+                            M3Switch { label: "Automatic capture when stable"; checked <=> root.auto-capture; toggled(v) => { root.toggle-auto-capture(v); } }
+                        }
+                    }
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 8px;
+                            Text { text: "Storage"; color: Theme.on-surface; font-weight: 700; font-size: 16px; }
+                            Text { text: root.storage-summary; color: Theme.secondary-text; font-size: 13px; }
+                            M3OutlinedButton {
+                                text: "Clean Temporary Files";
+                                clicked => { root.cleanup-temp-clicked(); }
+                            }
+                        }
+                    }
+
+                    M3Card {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 4px;
+                            Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 16px; }
+                            Text { text: "Version 0.1.0 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "MIT License • Slint, image, imageproc, ndarray, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status snackbar
+        if root.status-message != "": Rectangle {
+            height: 36px;
+            background: Theme.primary-container;
+            Text {
+                text: root.status-message;
+                color: Theme.on-primary-container;
+                font-size: 12px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // Bottom Material 3 Navigation Bar
+        Rectangle {
+            height: 68px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.outline.with-alpha(0.25);
+
+            HorizontalLayout {
+                padding-top: 6px;
+                padding-bottom: 6px;
+                M3NavItem { label: "Home"; glyph: "⌂"; active: root.active-screen == 0; clicked => { root.active-screen = 0; } }
+                M3NavItem { label: "Scan"; glyph: "◉"; active: root.active-screen == 1; clicked => { root.active-screen = 1; } }
+                M3NavItem { label: "Edit"; glyph: "✎"; active: root.active-screen == 2; clicked => { root.active-screen = 2; } }
+                M3NavItem { label: "Pages"; glyph: "▤"; active: root.active-screen == 3; clicked => { root.active-screen = 3; } }
+                M3NavItem { label: "Export"; glyph: "⤓"; active: root.active-screen == 4; clicked => { root.active-screen = 4; } }
+                M3NavItem { label: "Settings"; glyph: "⚙"; active: root.active-screen == 5; clicked => { root.active-screen = 5; } }
+            }
+        }
+    }
+}
