@@ -226,6 +226,7 @@ pub fn bind_ui_callbacks(
     ui: &MainWindow,
     state: Rc<RefCell<AppController>>,
     on_request_camera: impl Fn() + 'static,
+    on_capture_photo: impl Fn() + 'static,
     on_pick_gallery: impl Fn() + 'static,
     on_open_pdf: impl Fn(&str) + 'static,
     on_share_pdf: impl Fn(&str) + 'static,
@@ -254,11 +255,12 @@ pub fn bind_ui_callbacks(
 
     // New Scan / Camera
     {
+        let state = Rc::clone(&state);
         let weak = ui.as_weak();
         ui.on_new_scan_clicked(move || {
             on_request_camera();
             if let Some(ui) = weak.upgrade() {
-                ui.set_camera_status("Camera ready".into());
+                ui.set_camera_status(state.borrow().camera.status_label().into());
             }
         });
     }
@@ -309,7 +311,7 @@ pub fn bind_ui_callbacks(
         });
     }
 
-    // Capture placeholder (triggers OS bridge / Camera2 NDK frame capture)
+    // Capture via Android system camera intent (saves full-res JPEG to originals/)
     {
         let state = Rc::clone(&state);
         let weak = ui.as_weak();
@@ -318,15 +320,18 @@ pub fn bind_ui_callbacks(
             match st.camera.begin_capture() {
                 Ok(()) => {
                     st.camera.end_capture();
+                    drop(st);
                     if let Some(ui) = weak.upgrade() {
-                        ui.set_camera_status("Ready for capture".into());
-                        ui.set_status_message("Connect Camera2 surface on Pixel 8 or use Gallery".into());
+                        ui.set_camera_status("Opening camera...".into());
                     }
+                    on_capture_photo();
                 }
                 Err(err) => {
+                    drop(st);
                     if let Some(ui) = weak.upgrade() {
                         ui.set_status_message(format!("{err}").into());
                     }
+                    on_capture_photo();
                 }
             }
         });
@@ -591,11 +596,11 @@ pub fn bind_ui_callbacks(
         let state = Rc::clone(&state);
         let weak = ui.as_weak();
         ui.on_export_pdf_clicked(move |filename| {
-            let (doc, out_path, title) = {
+            let (doc, out_path, title, storage) = {
                 let st = state.borrow();
                 let name = filename.to_string();
                 let path = st.storage.pdf_path(&name);
-                (st.document.clone(), path, name)
+                (st.document.clone(), path, name, st.storage.clone())
             };
             if let Some(ui) = weak.upgrade() {
                 ui.set_is_busy(true);
@@ -615,6 +620,28 @@ pub fn bind_ui_callbacks(
             let weak_done = weak.clone();
             state.borrow().worker.submit(move || {
                 let res = export_document_to_pdf(&doc, &opts, |_done, _total| {});
+                let updated_pdfs = if res.is_ok() {
+                    storage
+                        .list_saved_pdfs()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|path| {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "scan.pdf".to_string());
+                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            (name, format_file_size(size), path.to_string_lossy().into_owned())
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let updated_usage = if res.is_ok() {
+                    storage.calculate_usage().ok()
+                } else {
+                    None
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak_done.upgrade() {
                         ui.set_is_busy(false);
@@ -625,6 +652,27 @@ pub fn bind_ui_callbacks(
                                 ui.set_last_export_path(
                                     info.output_path.to_string_lossy().into_owned().into(),
                                 );
+                                let items: Vec<SavedPdfSummary> = updated_pdfs
+                                    .into_iter()
+                                    .map(|(name, size_label, path)| SavedPdfSummary {
+                                        name: name.into(),
+                                        size_label: size_label.into(),
+                                        path: path.into(),
+                                    })
+                                    .collect();
+                                ui.set_saved_pdfs(ModelRc::new(VecModel::from(items)));
+                                if let Some(usage) = updated_usage {
+                                    ui.set_storage_summary(
+                                        format!(
+                                            "Total: {} (PDFs: {}, Originals: {}, Temp: {})",
+                                            format_file_size(usage.total_bytes()),
+                                            format_file_size(usage.pdfs_bytes),
+                                            format_file_size(usage.originals_bytes),
+                                            format_file_size(usage.temp_bytes),
+                                        )
+                                        .into(),
+                                    );
+                                }
                                 ui.set_status_message(
                                     format!("Saved PDF ({size_str})").into(),
                                 );

@@ -9,17 +9,25 @@ slint::include_modules!();
 mod android_entry {
     use super::ui::{apply_theme_to_ui, bind_ui_callbacks, AppController};
     use super::MainWindow;
-    use jni::objects::{JClass, JString};
-    use jni::JNIEnv;
+    use jni::objects::{JClass, JObject, JString, JValue};
+    use jni::{JNIEnv, JavaVM};
     use slint::android::AndroidApp;
     use slint::ComponentHandle;
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
 
+    struct JniBridge {
+        vm_ptr: usize,
+        activity_ptr: usize,
+    }
+
+    static JNI_BRIDGE: OnceLock<JniBridge> = OnceLock::new();
     static PENDING_EVENTS: OnceLock<Mutex<Vec<BridgeEvent>>> = OnceLock::new();
     static UI_WEAK: OnceLock<Mutex<Option<slint::Weak<MainWindow>>>> = OnceLock::new();
+    static INITIAL_SYSTEM_DARK: AtomicBool = AtomicBool::new(false);
 
     enum BridgeEvent {
         ImageImported(PathBuf),
@@ -35,6 +43,13 @@ mod android_entry {
                 .with_tag("ASAP-PDF"),
         );
 
+        let vm_ptr = app.vm_as_ptr() as usize;
+        let activity_ptr = app.activity_as_ptr() as usize;
+        let _ = JNI_BRIDGE.set(JniBridge {
+            vm_ptr,
+            activity_ptr,
+        });
+
         let data_dir = app
             .internal_data_path()
             .unwrap_or_else(|| PathBuf::from("/data/user/0/com.asappdf.scanner/files"));
@@ -42,7 +57,8 @@ mod android_entry {
         slint::android::init(app).expect("failed to initialize Slint Android backend");
 
         let main_window = MainWindow::new().expect("failed to create MainWindow");
-        let controller = Rc::new(RefCell::new(AppController::new(data_dir, false)));
+        let initial_dark = INITIAL_SYSTEM_DARK.load(Ordering::Relaxed);
+        let controller = Rc::new(RefCell::new(AppController::new(data_dir, initial_dark)));
 
         let _ = UI_WEAK.set(Mutex::new(Some(main_window.as_weak())));
         let _ = PENDING_EVENTS.set(Mutex::new(Vec::new()));
@@ -51,6 +67,7 @@ mod android_entry {
             &main_window,
             Rc::clone(&controller),
             || invoke_activity_void("requestCameraPermission"),
+            || invoke_activity_void("capturePhoto"),
             || invoke_activity_void("openGalleryPicker"),
             |path| invoke_activity_string("openPdf", path),
             |path| invoke_activity_string("sharePdf", path),
@@ -102,15 +119,65 @@ mod android_entry {
         main_window.run().expect("Slint event loop failed");
     }
 
+    fn with_activity_env<F>(f: F)
+    where
+        F: FnOnce(&mut JNIEnv, &JObject),
+    {
+        let Some(bridge) = JNI_BRIDGE.get() else {
+            log::warn!("JNI bridge not initialized");
+            return;
+        };
+        if bridge.vm_ptr == 0 || bridge.activity_ptr == 0 {
+            log::warn!("JNI bridge pointers are null");
+            return;
+        }
+        let vm = match unsafe { JavaVM::from_raw(bridge.vm_ptr as *mut jni::sys::JavaVM) } {
+            Ok(vm) => vm,
+            Err(err) => {
+                log::error!("Failed to get JavaVM from raw pointer: {err}");
+                return;
+            }
+        };
+        let mut env = match vm.attach_current_thread() {
+            Ok(env) => env,
+            Err(err) => {
+                log::error!("Failed to attach thread to JVM: {err}");
+                return;
+            }
+        };
+        let activity =
+            std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(bridge.activity_ptr as jni::sys::jobject) });
+        f(&mut env, &activity);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
+    }
+
     fn invoke_activity_void(method: &str) {
         log::info!("OS bridge invoke: {method}");
-        // Wired to MainActivity.kt via JNI static dispatch in production APK.
-        let _ = method;
+        with_activity_env(|env, activity| {
+            if let Err(err) = env.call_method(activity, method, "()V", &[]) {
+                log::error!("JNI call {method}() failed: {err}");
+            }
+        });
     }
 
     fn invoke_activity_string(method: &str, arg: &str) {
         log::info!("OS bridge invoke: {method}({arg})");
-        let _ = (method, arg);
+        with_activity_env(|env, activity| {
+            let jarg = match env.new_string(arg) {
+                Ok(s) => s,
+                Err(err) => {
+                    log::error!("Failed to create JString for {method}: {err}");
+                    return;
+                }
+            };
+            let jval = JValue::from(&jarg);
+            if let Err(err) = env.call_method(activity, method, "(Ljava/lang/String;)V", &[jval]) {
+                log::error!("JNI call {method}(String) failed: {err}");
+            }
+        });
     }
 
     fn push_event(ev: BridgeEvent) {
@@ -147,6 +214,8 @@ mod android_entry {
         _class: JClass,
         is_dark: jni::sys::jboolean,
     ) {
-        push_event(BridgeEvent::SystemThemeChanged(is_dark != 0));
+        let dark = is_dark != 0;
+        INITIAL_SYSTEM_DARK.store(dark, Ordering::Relaxed);
+        push_event(BridgeEvent::SystemThemeChanged(dark));
     }
 }
