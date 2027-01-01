@@ -137,9 +137,21 @@ mod android_entry {
                     for event in events {
                         match event {
                             BridgeEvent::ImageImported(path) => {
+                                let was_retake = st.retake_page_idx.is_some();
+                                let on_scan_screen = ui.get_active_screen() == 1;
                                 st.import_image_path(&ui, path);
-                                ui.set_active_screen(2);
-                                invoke_activity_void("stopCameraPreview");
+                                if was_retake {
+                                    // Retake finished: go back to Pages so user sees updated page.
+                                    ui.set_active_screen(3);
+                                    invoke_activity_void("stopCameraPreview");
+                                } else if on_scan_screen {
+                                    // Continuous scanning: stay on live camera and keep scanning!
+                                    ui.set_capture_flash_seq(ui.get_capture_flash_seq() + 1);
+                                } else {
+                                    // Gallery import from Home/Editor: jump to Editor.
+                                    ui.set_active_screen(2);
+                                    invoke_activity_void("stopCameraPreview");
+                                }
                             }
                             BridgeEvent::CameraPermissionResult(granted) => {
                                 if granted {

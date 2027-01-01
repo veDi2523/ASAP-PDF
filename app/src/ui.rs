@@ -57,6 +57,8 @@ pub struct AppController {
     pub thumbnails: HashMap<String, Image>,
     pub selected_pages_batch: HashSet<String>,
     pub selected_pdfs_batch: HashSet<String>,
+    /// When set, the next captured image replaces this page index instead of appending.
+    pub retake_page_idx: Option<usize>,
 }
 
 impl AppController {
@@ -75,6 +77,7 @@ impl AppController {
             thumbnails: HashMap::new(),
             selected_pages_batch: HashSet::new(),
             selected_pdfs_batch: HashSet::new(),
+            retake_page_idx: None,
         }
     }
 
@@ -84,10 +87,47 @@ impl AppController {
         }
     }
 
-    /// Imports an image file into the active document, optionally running auto-crop detection.
+    /// Imports an image file into the active document (or replaces `retake_page_idx` if retaking),
+    /// updating background thumbnails and UI badges without interrupting continuous scanning.
     pub fn import_image_path(&mut self, ui: &MainWindow, path: PathBuf) {
         match load_image(&path) {
             Ok(img) => {
+                if let Some(target_idx) = self.retake_page_idx.take() {
+                    ui.set_retake_page_label("".into());
+                    if let Some(page) = self.document.pages.get_mut(target_idx) {
+                        page.original_path = path;
+                        if self.settings.scanning.auto_crop {
+                            let det = detect_document(&img);
+                            page.config.crop_quad = det.quad;
+                            ui.set_det_confidence(det.confidence);
+                        } else {
+                            page.config.crop_quad = CropQuad::full_frame();
+                        }
+                        let quad = page.config.crop_quad;
+                        let page_id = page.id.clone();
+                        let cfg = page.config.clone();
+                        // Update thumbnail in background list immediately.
+                        let small = downscale_if_needed(&img, 600);
+                        if let Ok(processed) = process_page_image(&small, &cfg) {
+                            let thumb = downscale_if_needed(&processed, 320).to_rgba8();
+                            let mut thumb_buf =
+                                SharedPixelBuffer::<Rgba8Pixel>::new(thumb.width(), thumb.height());
+                            thumb_buf.make_mut_bytes().copy_from_slice(thumb.as_raw());
+                            let thumb_img = Image::from_rgba8(thumb_buf);
+                            self.thumbnails.insert(page_id, thumb_img.clone());
+                            ui.set_last_captured_thumb(thumb_img);
+                            ui.set_has_last_captured_thumb(true);
+                        }
+                        self.active_page_idx = Some(target_idx);
+                        self.crop_history = Some(CropHistory::new(quad));
+                        Self::sync_crop_quad_to_ui(ui, &quad);
+                        self.refresh_preview(ui);
+                        self.refresh_page_list(ui);
+                        show_toast(ui, format!("Page {} retaken", target_idx + 1));
+                        return;
+                    }
+                }
+
                 let mut config = PageConfig {
                     quality: self.settings.scanning.default_quality,
                     filter: self.settings.scanning.default_filter,
@@ -102,13 +142,32 @@ impl AppController {
                 }
                 let page = DocumentPage::new(path, config);
                 let crop_quad = page.config.crop_quad;
+                let page_id = page.id.clone();
+                let cfg = page.config.clone();
+
+                // Generate cached thumbnail immediately so continuous scans populate Pages grid in background.
+                let small = downscale_if_needed(&img, 540);
+                if let Ok(processed) = process_page_image(&small, &cfg) {
+                    let thumb = downscale_if_needed(&processed, 320).to_rgba8();
+                    let mut thumb_buf =
+                        SharedPixelBuffer::<Rgba8Pixel>::new(thumb.width(), thumb.height());
+                    thumb_buf.make_mut_bytes().copy_from_slice(thumb.as_raw());
+                    let thumb_img = Image::from_rgba8(thumb_buf);
+                    self.thumbnails.insert(page_id, thumb_img.clone());
+                    ui.set_last_captured_thumb(thumb_img);
+                    ui.set_has_last_captured_thumb(true);
+                }
+
                 Self::sync_crop_quad_to_ui(ui, &crop_quad);
                 self.document.add_page(page);
-                self.active_page_idx = Some(self.document.page_count() - 1);
+                let new_idx = self.document.page_count() - 1;
+                self.active_page_idx = Some(new_idx);
                 self.crop_history = Some(CropHistory::new(crop_quad));
-                self.refresh_preview(ui);
                 self.refresh_page_list(ui);
-                show_toast(ui, "Page added");
+                if ui.get_active_screen() != 1 {
+                    self.refresh_preview(ui);
+                }
+                show_toast(ui, format!("Page {} saved", new_idx + 1));
             }
             Err(err) => {
                 show_toast(ui, format!("Import failed: {err}"));
@@ -219,6 +278,14 @@ impl AppController {
     pub fn refresh_page_list(&self, ui: &MainWindow) {
         ui.set_page_count(self.document.page_count() as i32);
         ui.set_pages_selected_count(self.selected_pages_batch.len() as i32);
+        if let Some(last) = self.document.pages.last() {
+            if let Some(thumb) = self.thumbnails.get(&last.id) {
+                ui.set_last_captured_thumb(thumb.clone());
+                ui.set_has_last_captured_thumb(true);
+            }
+        } else {
+            ui.set_has_last_captured_thumb(false);
+        }
         let items: Vec<PageSummary> = self
             .document
             .pages
@@ -830,6 +897,32 @@ pub fn bind_ui_callbacks(
             }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_page_retake(move |idx| {
+            let mut st = state.borrow_mut();
+            let target = idx.max(0) as usize;
+            if target < st.document.page_count() {
+                st.retake_page_idx = Some(target);
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_retake_page_label(format!("Retaking Page {}", target + 1).into());
+                    show_toast(&ui, format!("Capture replacement for Page {}", target + 1));
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_cancel_retake(move || {
+            state.borrow_mut().retake_page_idx = None;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_retake_page_label("".into());
+                show_toast(&ui, "Retake cancelled");
             }
         });
     }

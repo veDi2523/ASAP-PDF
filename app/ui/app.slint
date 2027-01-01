@@ -37,6 +37,7 @@ component PageGridCard inherits M3Card {
     callback toggle-check(int);
     callback move-prev(int);
     callback move-next(int);
+    callback retake(int);
     callback duplicate(int);
     callback delete(int);
 
@@ -136,6 +137,10 @@ component PageGridCard inherits M3Card {
                 clicked => { root.move-next(root.page.index); }
             }
             M3OutlinedButton {
+                icon: "camera"; height: 32px; horizontal-stretch: 1;
+                clicked => { root.retake(root.page.index); }
+            }
+            M3OutlinedButton {
                 icon: "copy"; height: 32px; horizontal-stretch: 1;
                 clicked => { root.duplicate(root.page.index); }
             }
@@ -169,6 +174,10 @@ export component MainWindow inherits Window {
     in-out property <bool> has-preview: false;
     in-out property <image> camera-preview-image;
     in-out property <bool> has-camera-preview: false;
+    in-out property <image> last-captured-thumb;
+    in-out property <bool> has-last-captured-thumb: false;
+    in-out property <int> capture-flash-seq: 0;
+    in-out property <string> retake-page-label: "";
     in-out property <float> camera-aspect: 0.75;
     in-out property <bool> flash-on: false;
     in-out property <bool> auto-capture: false;
@@ -269,6 +278,8 @@ export component MainWindow inherits Window {
     callback fine-rotate-step(float);
     callback apply-layout-all-clicked();
     callback page-selected(int);
+    callback page-retake(int);
+    callback cancel-retake();
     callback page-delete(int);
     callback page-duplicate(int);
     callback page-move-up(int);
@@ -637,6 +648,33 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // Retake mode banner inside viewfinder
+                    if root.retake-page-label != "": Rectangle {
+                        x: (parent.width - self.width) / 2; y: 46px; height: 30px;
+                        border-radius: 15px; background: Theme.primary;
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 6px; spacing: 8px;
+                            Text {
+                                text: root.retake-page-label;
+                                color: Theme.on-primary; font-size: 12px; font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 20px; height: 20px; border-radius: 10px;
+                                    background: #000000.with-alpha(0.25);
+                                    TouchArea { clicked => { root.cancel-retake(); } }
+                                    M3Icon {
+                                        name: "close"; size: 13px; tint: #FFFFFF;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if !root.has-camera-preview: VerticalLayout {
                         alignment: center; spacing: 10px;
                         HorizontalLayout {
@@ -703,9 +741,31 @@ export component MainWindow inherits Window {
                     }
                     VerticalLayout {
                         alignment: center; horizontal-stretch: 1;
-                        M3OutlinedButton {
-                            text: "Done (" + root.page-count + ")"; icon: "check"; height: 44px;
-                            clicked => { root.navigate-to(3); }
+                        // Continuous scanning thumbnail pill -> jump straight to Pages to review/delete/retake!
+                        Rectangle {
+                            height: 46px; border-radius: 23px;
+                            background: Theme.surface;
+                            border-width: 1px; border-color: Theme.outline.with-alpha(0.6);
+                            TouchArea { clicked => { root.navigate-to(3); } }
+                            HorizontalLayout {
+                                padding-left: 6px; padding-right: 10px; spacing: 6px; alignment: center;
+                                if root.has-last-captured-thumb: VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 32px; height: 32px; border-radius: 8px; clip: true;
+                                        background: #000000;
+                                        Image {
+                                            width: 100%; height: 100%;
+                                            source: root.last-captured-thumb; image-fit: cover;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.page-count > 0 ? ("Pages (" + root.page-count + ")") : "Pages";
+                                    color: Theme.on-surface; font-size: 12px; font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                     }
                 }
@@ -1234,6 +1294,7 @@ export component MainWindow inherits Window {
                             toggle-check(i) => { root.pages-toggle-check(i); }
                             move-prev(i) => { root.page-move-up(i); }
                             move-next(i) => { root.page-move-down(i); }
+                            retake(i) => { root.page-retake(i); root.navigate-to(1); }
                             duplicate(i) => { root.page-duplicate(i); }
                             delete(i) => { root.page-delete(i); }
                         }
@@ -1245,6 +1306,7 @@ export component MainWindow inherits Window {
                             toggle-check(i) => { root.pages-toggle-check(i); }
                             move-prev(i) => { root.page-move-up(i); }
                             move-next(i) => { root.page-move-down(i); }
+                            retake(i) => { root.page-retake(i); root.navigate-to(1); }
                             duplicate(i) => { root.page-duplicate(i); }
                             delete(i) => { root.page-delete(i); }
                         }
@@ -1411,7 +1473,7 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 16px; spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.6 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.7 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }
