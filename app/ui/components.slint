@@ -140,6 +140,55 @@ export component M3Icon inherits Rectangle {
         fill: root.tint;
         commands: "M 9 16.17 L 4.83 12 L 3.41 13.41 L 9 19 L 21 7 L 19.59 5.59 Z";
     }
+
+    if root.name == "crop": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 17 15 L 19 15 L 19 7 C 19 5.9 18.1 5 17 5 L 9 5 L 9 7 L 17 7 Z M 7 17 L 7 1 L 5 1 L 5 5 L 1 5 L 1 7 L 5 7 L 5 17 C 5 18.1 5.9 19 7 19 L 17 19 L 17 23 L 19 23 L 19 19 L 23 19 L 23 17 Z";
+    }
+
+    if root.name == "tune": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 3 17 L 3 19 L 9 19 L 9 17 Z M 3 5 L 3 7 L 13 7 L 13 5 Z M 13 21 L 13 19 L 21 19 L 21 17 L 13 17 L 13 15 L 11 15 L 11 21 Z M 7 9 L 7 11 L 3 11 L 3 13 L 7 13 L 7 15 L 9 15 L 9 9 Z M 21 13 L 21 11 L 11 11 L 11 13 Z M 15 9 L 17 9 L 17 7 L 21 7 L 21 5 L 17 5 L 17 3 L 15 3 Z";
+    }
+
+    if root.name == "filter": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 12 3 C 7.03 3 3 7.03 3 12 C 3 16.97 7.03 21 12 21 C 12.83 21 13.5 20.33 13.5 19.5 C 13.5 19.11 13.35 18.76 13.11 18.49 C 12.88 18.23 12.73 17.88 12.73 17.5 C 12.73 16.67 13.4 16 14.23 16 L 16 16 C 18.76 16 21 13.76 21 11 C 21 6.58 16.97 3 12 3 Z M 6.5 12 C 5.67 12 5 11.33 5 10.5 C 5 9.67 5.67 9 6.5 9 C 7.33 9 8 9.67 8 10.5 C 8 11.33 7.33 12 6.5 12 Z M 9.5 8 C 8.67 8 8 7.33 8 6.5 C 8 5.67 8.67 5 9.5 5 C 10.33 5 11 5.67 11 6.5 C 11 7.33 10.33 8 9.5 8 Z M 14.5 8 C 13.67 8 13 7.33 13 6.5 C 13 5.67 13.67 5 14.5 5 C 15.33 5 16 5.67 16 6.5 C 16 7.33 15.33 8 14.5 8 Z M 17.5 12 C 16.67 12 16 11.33 16 10.5 C 16 9.67 16.67 9 17.5 9 C 18.33 9 19 9.67 19 10.5 C 19 11.33 18.33 12 17.5 12 Z";
+    }
+
+    if root.name == "undo": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 12.5 8 C 9.85 8 7.45 8.99 5.6 10.6 L 2 7 L 2 16 L 11 16 L 7.38 12.38 C 8.77 11.22 10.54 10.5 12.5 10.5 C 16.04 10.5 19.05 12.81 20.1 16 L 22.47 15.22 C 21.08 11.03 17.15 8 12.5 8 Z";
+    }
+
+    if root.name == "redo": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 18.4 10.6 C 16.55 8.99 14.15 8 11.5 8 C 6.85 8 2.92 11.03 1.54 15.22 L 3.9 16 C 4.95 12.81 7.95 10.5 11.5 10.5 C 13.45 10.5 15.23 11.22 16.62 12.38 L 13 16 L 22 16 L 22 7 Z";
+    }
+
+    if root.name == "reset": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 12 5 L 12 1 L 7 6 L 12 11 L 12 7 C 15.31 7 18 9.69 18 13 C 18 16.31 15.31 19 12 19 C 8.69 19 6 16.31 6 13 L 4 13 C 4 17.42 7.58 21 12 21 C 16.42 21 20 17.42 20 13 C 20 8.58 16.42 5 12 5 Z";
+    }
+
+    if root.name == "auto": Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        commands: "M 19 9 L 20.25 6.25 L 23 5 L 20.25 3.75 L 19 1 L 17.75 3.75 L 15 5 L 17.75 6.25 Z M 11.5 9.5 L 9 4 L 6.5 9.5 L 1 12 L 6.5 14.5 L 9 20 L 11.5 14.5 L 17 12 Z M 19 15 L 17.75 17.75 L 15 19 L 17.75 20.25 L 19 23 L 20.25 20.25 L 23 19 L 20.25 17.75 Z";
+    }
 }
 
 export component M3Card inherits Rectangle {
@@ -366,6 +415,129 @@ export component M3NavItem inherits Rectangle {
             font-size: 10px;
             font-weight: active ? 700 : 500;
             horizontal-alignment: center;
+        }
+    }
+}
+
+export component M3ToolTab inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active: false;
+    callback clicked;
+
+    height: 54px;
+    horizontal-stretch: 1;
+    border-radius: 12px;
+    background: active ? Theme.primary-container :
+        touch.pressed ? Theme.surface-variant : transparent;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        HorizontalLayout {
+            alignment: center;
+            M3Icon {
+                name: root.icon;
+                size: 20px;
+                tint: active ? Theme.on-primary-container : Theme.icon;
+            }
+        }
+        Text {
+            text: root.label;
+            color: active ? Theme.on-primary-container : Theme.secondary-text;
+            font-size: 10px;
+            font-weight: active ? 700 : 500;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+export component M3Slider inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text: "";
+    in property <float> minimum: 0.0;
+    in property <float> maximum: 1.0;
+    in-out property <float> value: 0.5;
+    callback changed(float);
+    callback released(float);
+
+    height: 36px;
+    background: transparent;
+
+    property <float> ratio: clamp((root.value - root.minimum) / max(root.maximum - root.minimum, 0.0001), 0.0, 1.0);
+
+    HorizontalLayout {
+        spacing: 10px;
+        Text {
+            text: root.label;
+            width: 72px;
+            color: Theme.on-surface;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        track := Rectangle {
+            horizontal-stretch: 1;
+            height: 36px;
+            background: transparent;
+
+            // Background rail
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 100%;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.outline.with-alpha(0.45);
+            }
+            // Active fill
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                x: 0px;
+                width: parent.width * root.ratio;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.primary;
+            }
+            // Thumb
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                x: clamp(parent.width * root.ratio - self.width / 2, 0px, parent.width - self.width);
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.primary;
+                border-width: 2px;
+                border-color: Theme.on-primary;
+            }
+
+            slider-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
+                        root.value = clamp(
+                            root.minimum + (self.mouse-x / max(self.width, 1px)) * (root.maximum - root.minimum),
+                            root.minimum,
+                            root.maximum
+                        );
+                        root.changed(root.value);
+                    } else if (ev.kind == PointerEventKind.up) {
+                        root.released(root.value);
+                    }
+                }
+            }
+        }
+        Text {
+            text: root.value-text;
+            width: 38px;
+            color: Theme.secondary-text;
+            font-size: 11px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
         }
     }
 }

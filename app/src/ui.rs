@@ -2,9 +2,9 @@
 
 use crate::camera::CameraController;
 use crate::{AccentPresetItem, MainWindow, PageSummary, SavedPdfSummary, Theme};
-use asap_core::crop::CropHistory;
+use asap_core::crop::{CropHistory, CropQuad, Point2D};
 use asap_core::document_detection::detect_document;
-use asap_core::filters::FilterKind;
+use asap_core::filters::{FilterAdjustments, FilterKind};
 use asap_core::image_processing::{downscale_if_needed, load_image, QualityPreset};
 use asap_core::page_manager::{Document, DocumentPage, PageConfig, PageOrientation, PaperSize};
 use asap_core::pdf_engine::{export_document_to_pdf, PdfExportOptions, PdfMetadata};
@@ -68,17 +68,10 @@ impl AppController {
                     let det = detect_document(&img);
                     config.crop_quad = det.quad;
                     ui.set_det_confidence(det.confidence);
-                    ui.set_tl_x(det.quad.top_left.x);
-                    ui.set_tl_y(det.quad.top_left.y);
-                    ui.set_tr_x(det.quad.top_right.x);
-                    ui.set_tr_y(det.quad.top_right.y);
-                    ui.set_br_x(det.quad.bottom_right.x);
-                    ui.set_br_y(det.quad.bottom_right.y);
-                    ui.set_bl_x(det.quad.bottom_left.x);
-                    ui.set_bl_y(det.quad.bottom_left.y);
                 }
                 let page = DocumentPage::new(path, config);
                 let crop_quad = page.config.crop_quad;
+                Self::sync_crop_quad_to_ui(ui, &crop_quad);
                 self.document.add_page(page);
                 self.active_page_idx = Some(self.document.page_count() - 1);
                 self.crop_history = Some(CropHistory::new(crop_quad));
@@ -92,21 +85,44 @@ impl AppController {
         }
     }
 
+    pub fn sync_crop_quad_to_ui(ui: &MainWindow, quad: &CropQuad) {
+        ui.set_crop_tl_x(quad.top_left.x);
+        ui.set_crop_tl_y(quad.top_left.y);
+        ui.set_crop_tr_x(quad.top_right.x);
+        ui.set_crop_tr_y(quad.top_right.y);
+        ui.set_crop_br_x(quad.bottom_right.x);
+        ui.set_crop_br_y(quad.bottom_right.y);
+        ui.set_crop_bl_x(quad.bottom_left.x);
+        ui.set_crop_bl_y(quad.bottom_left.y);
+    }
+
     pub fn refresh_preview(&self, ui: &MainWindow) {
         let Some(idx) = self.active_page_idx else {
             ui.set_has_preview(false);
+            ui.set_has_editor_original(false);
             return;
         };
         let Some(page) = self.document.pages.get(idx) else {
             ui.set_has_preview(false);
+            ui.set_has_editor_original(false);
             return;
         };
         let Ok(original) = load_image(&page.original_path) else {
             ui.set_has_preview(false);
+            ui.set_has_editor_original(false);
             return;
         };
-        // Downscale before processing for snappy near-real-time editor preview.
-        let small = downscale_if_needed(&original, 720);
+        // Downscale once for snappy editor previews & manual crop overlay.
+        let small = downscale_if_needed(&original, 900);
+        let orig_rgba = small.to_rgba8();
+        let mut orig_buf =
+            SharedPixelBuffer::<Rgba8Pixel>::new(orig_rgba.width(), orig_rgba.height());
+        orig_buf.make_mut_bytes().copy_from_slice(orig_rgba.as_raw());
+        ui.set_editor_original_image(Image::from_rgba8(orig_buf));
+        ui.set_editor_original_aspect(orig_rgba.width() as f32 / orig_rgba.height().max(1) as f32);
+        ui.set_has_editor_original(true);
+        Self::sync_crop_quad_to_ui(ui, &page.config.crop_quad);
+
         if let Ok(processed) = process_page_image(&small, &page.config) {
             let rgba = processed.to_rgba8();
             let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(rgba.width(), rgba.height());
@@ -118,6 +134,11 @@ impl AppController {
             ui.set_selected_quality(quality_to_index(page.config.quality));
             ui.set_selected_paper(paper_to_index(page.config.paper_size));
             ui.set_selected_orientation(orientation_to_index(page.config.orientation));
+            ui.set_brightness(page.config.adjustments.brightness);
+            ui.set_contrast(page.config.adjustments.contrast);
+            ui.set_sharpness(page.config.adjustments.sharpness);
+            ui.set_threshold(page.config.adjustments.threshold);
+            ui.set_fine_rotation(page.config.fine_rotation_deg);
         }
         if let Some(hist) = &self.crop_history {
             ui.set_can_undo_crop(hist.can_undo());
@@ -467,13 +488,134 @@ pub fn bind_ui_callbacks(
         let weak = ui.as_weak();
         ui.on_reset_crop_clicked(move || {
             let mut st = state.borrow_mut();
+            let full = CropQuad::full_frame();
             if let Some(hist) = &mut st.crop_history {
-                hist.reset_to_auto();
-                let quad = hist.current();
+                hist.push(full);
+            } else {
+                st.crop_history = Some(CropHistory::new(full));
+            }
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.crop_quad = full;
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                AppController::sync_crop_quad_to_ui(&ui, &full);
+                st.refresh_preview(&ui);
+                ui.set_status_message("Crop reset to full frame".into());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_auto_detect_crop_clicked(move || {
+            let mut st = state.borrow_mut();
+            let detected = st.active_page_idx.and_then(|active| {
+                st.document.pages.get(active).and_then(|page| {
+                    load_image(&page.original_path).ok().map(|img| detect_document(&img))
+                })
+            });
+            if let Some(det) = detected {
+                if let Some(hist) = &mut st.crop_history {
+                    hist.push(det.quad);
+                } else {
+                    st.crop_history = Some(CropHistory::new(det.quad));
+                }
+                if let Some(active) = st.active_page_idx {
+                    if let Some(page) = st.document.pages.get_mut(active) {
+                        page.config.crop_quad = det.quad;
+                    }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    AppController::sync_crop_quad_to_ui(&ui, &det.quad);
+                    ui.set_status_message(if det.is_fallback {
+                        "No clear edges found — using full frame".into()
+                    } else {
+                        "Document edges detected".into()
+                    });
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_apply_crop_clicked(move |tlx, tly, trx, try_, brx, bry, blx, bly| {
+            let mut st = state.borrow_mut();
+            let quad = CropQuad {
+                top_left: Point2D::new(tlx, tly),
+                top_right: Point2D::new(trx, try_),
+                bottom_right: Point2D::new(brx, bry),
+                bottom_left: Point2D::new(blx, bly),
+            }
+            .clamped();
+            if quad.is_valid() {
+                if let Some(hist) = &mut st.crop_history {
+                    hist.push(quad);
+                } else {
+                    st.crop_history = Some(CropHistory::new(quad));
+                }
                 if let Some(active) = st.active_page_idx {
                     if let Some(page) = st.document.pages.get_mut(active) {
                         page.config.crop_quad = quad;
                     }
+                }
+                if let Some(ui) = weak.upgrade() {
+                    st.refresh_preview(&ui);
+                    ui.set_status_message("Perspective crop applied".into());
+                }
+            } else if let Some(ui) = weak.upgrade() {
+                ui.set_status_message("Invalid crop corners — keep quad convex".into());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_adjustments_changed(move |bright, cont, sharp, thresh| {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.adjustments = FilterAdjustments {
+                        brightness: bright,
+                        contrast: cont,
+                        sharpness: sharp,
+                        threshold: thresh,
+                    }
+                    .clamped();
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_reset_adjustments_clicked(move || {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.adjustments = FilterAdjustments::default();
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                st.refresh_preview(&ui);
+                ui.set_status_message("Adjustments reset".into());
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_fine_rotate_step(move |delta| {
+            let mut st = state.borrow_mut();
+            if let Some(active) = st.active_page_idx {
+                if let Some(page) = st.document.pages.get_mut(active) {
+                    page.config.fine_rotation_deg =
+                        (page.config.fine_rotation_deg + delta).clamp(-45.0, 45.0);
                 }
             }
             if let Some(ui) = weak.upgrade() {
@@ -541,7 +683,11 @@ pub fn bind_ui_callbacks(
         let weak = ui.as_weak();
         ui.on_page_selected(move |idx| {
             let mut st = state.borrow_mut();
-            st.active_page_idx = Some(idx.max(0) as usize);
+            let target = idx.max(0) as usize;
+            st.active_page_idx = Some(target);
+            if let Some(quad) = st.document.pages.get(target).map(|p| p.config.crop_quad) {
+                st.crop_history = Some(CropHistory::new(quad));
+            }
             if let Some(ui) = weak.upgrade() {
                 st.refresh_preview(&ui);
             }

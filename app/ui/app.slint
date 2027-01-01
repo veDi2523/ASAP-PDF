@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { M3Card, M3FilledButton, M3OutlinedButton, M3Chip, M3Switch, M3NavItem, M3Icon } from "components.slint";
+import { M3Card, M3FilledButton, M3OutlinedButton, M3Chip, M3Switch, M3NavItem, M3Icon, M3ToolTab, M3Slider } from "components.slint";
 export { Theme }
 
 export struct PageSummary {
@@ -63,6 +63,19 @@ export component MainWindow inherits Window {
     in-out property <float> bl-y: 0.9;
 
     // Editor state
+    // editor-tab: 0=Crop, 1=Filter, 2=Adjust, 3=Rotate, 4=Layout
+    in-out property <int> editor-tab: 1;
+    in-out property <image> editor-original-image;
+    in-out property <bool> has-editor-original: false;
+    in-out property <float> editor-original-aspect: 0.75;
+    in-out property <float> crop-tl-x: 0.05;
+    in-out property <float> crop-tl-y: 0.05;
+    in-out property <float> crop-tr-x: 0.95;
+    in-out property <float> crop-tr-y: 0.05;
+    in-out property <float> crop-br-x: 0.95;
+    in-out property <float> crop-br-y: 0.95;
+    in-out property <float> crop-bl-x: 0.05;
+    in-out property <float> crop-bl-y: 0.95;
     in-out property <int> selected-filter: 1; // 0=Orig, 1=Auto, 2=Gray, 3=B&W, 4=Whiteboard
     in-out property <int> selected-quality: 2; // 0=Low, 1=Medium, 2=High
     in-out property <int> selected-paper: 2; // 0=Orig, 1=A3, 2=A4, 3=A5, 4=Letter, 5=Legal, 6=Custom
@@ -105,8 +118,13 @@ export component MainWindow inherits Window {
     callback auto-deskew-clicked();
     callback reset-rotation-clicked();
     callback reset-crop-clicked();
+    callback auto-detect-crop-clicked();
+    callback apply-crop-clicked(float, float, float, float, float, float, float, float);
     callback undo-crop-clicked();
     callback redo-crop-clicked();
+    callback adjustments-changed(float, float, float, float);
+    callback reset-adjustments-clicked();
+    callback fine-rotate-step(float);
     callback apply-layout-all-clicked();
     callback page-selected(int);
     callback page-delete(int);
@@ -555,35 +573,31 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // === SCREEN 2: EDITOR ===
-            if root.active-screen == 2: Flickable {
-                width: 100%;
-                height: 100%;
-                viewport-height: editor-content.preferred-height;
-                viewport-width: self.width;
+            // === SCREEN 2: EDITOR (Big preview + subfolder menus + icon rail) ===
+            if root.active-screen == 2: VerticalLayout {
+                spacing: 0px;
 
-                editor-content := VerticalLayout {
-                    width: parent.width;
-                    padding: 16px;
-                    spacing: 12px;
+                // Large flexible preview area
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.background;
 
-                    M3Card {
-                        height: 260px;
+                    editor-stage := Rectangle {
+                        x: 10px;
+                        y: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height - 20px;
+                        border-radius: 16px;
+                        background: Theme.is-dark ? #0D0F14 : Theme.surface-variant;
                         clip: true;
-                        if root.has-preview: Image {
-                            width: 100%;
-                            height: 100%;
-                            source: root.preview-image;
-                            image-fit: contain;
-                        }
-                        if !root.has-preview: VerticalLayout {
+
+                        // Empty state
+                        if !root.has-preview && !root.has-editor-original: VerticalLayout {
                             alignment: center;
-                            spacing: 8px;
-                            M3Icon {
-                                name: "edit";
-                                size: 32px;
-                                tint: Theme.secondary-text;
-                                x: (parent.width - self.width) / 2;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                alignment: center;
+                                M3Icon { name: "edit"; size: 36px; tint: Theme.secondary-text; }
                             }
                             Text {
                                 text: "No page loaded — scan or import a page first.";
@@ -592,92 +606,395 @@ export component MainWindow inherits Window {
                                 horizontal-alignment: center;
                             }
                         }
+
+                        // Processed preview (Filter / Adjust / Rotate / Layout tabs)
+                        if root.editor-tab != 0 && root.has-preview: Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.preview-image;
+                            image-fit: contain;
+                        }
+
+                        // Interactive manual perspective crop overlay (Crop tab)
+                        if root.editor-tab == 0 && root.has-editor-original: crop-box := Rectangle {
+                            property <length> img-w: min(editor-stage.width - 20px, (editor-stage.height - 20px) * max(root.editor-original-aspect, 0.25));
+                            property <length> img-h: min(editor-stage.height - 20px, (editor-stage.width - 20px) / max(root.editor-original-aspect, 0.25));
+                            width: self.img-w;
+                            height: self.img-h;
+                            x: (editor-stage.width - self.width) / 2;
+                            y: (editor-stage.height - self.height) / 2;
+
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: root.editor-original-image;
+                                image-fit: fill;
+                            }
+
+                            // Quadrilateral perspective selection box
+                            Path {
+                                width: 100%;
+                                height: 100%;
+                                viewbox-x: 0;
+                                viewbox-y: 0;
+                                viewbox-width: 1;
+                                viewbox-height: 1;
+                                fit: fill;
+                                fill: Theme.primary.with-alpha(0.18);
+                                stroke: Theme.primary;
+                                stroke-width: 2.5px;
+
+                                MoveTo { x: root.crop-tl-x; y: root.crop-tl-y; }
+                                LineTo { x: root.crop-tr-x; y: root.crop-tr-y; }
+                                LineTo { x: root.crop-br-x; y: root.crop-br-y; }
+                                LineTo { x: root.crop-bl-x; y: root.crop-bl-y; }
+                                Close {}
+                            }
+
+                            // Draggable Top-Left handle (48x48 touch target)
+                            Rectangle {
+                                x: root.crop-tl-x * crop-box.width - 24px;
+                                y: root.crop-tl-y * crop-box.height - 24px;
+                                width: 48px; height: 48px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 13px; y: 13px;
+                                    width: 22px; height: 22px; border-radius: 11px;
+                                    background: #FFFFFF;
+                                    border-width: 3px; border-color: Theme.primary;
+                                }
+                                TouchArea {
+                                    moved => {
+                                        root.crop-tl-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                        root.crop-tl-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
+                                    }
+                                }
+                            }
+
+                            // Draggable Top-Right handle
+                            Rectangle {
+                                x: root.crop-tr-x * crop-box.width - 24px;
+                                y: root.crop-tr-y * crop-box.height - 24px;
+                                width: 48px; height: 48px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 13px; y: 13px;
+                                    width: 22px; height: 22px; border-radius: 11px;
+                                    background: #FFFFFF;
+                                    border-width: 3px; border-color: Theme.primary;
+                                }
+                                TouchArea {
+                                    moved => {
+                                        root.crop-tr-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                        root.crop-tr-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
+                                    }
+                                }
+                            }
+
+                            // Draggable Bottom-Right handle
+                            Rectangle {
+                                x: root.crop-br-x * crop-box.width - 24px;
+                                y: root.crop-br-y * crop-box.height - 24px;
+                                width: 48px; height: 48px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 13px; y: 13px;
+                                    width: 22px; height: 22px; border-radius: 11px;
+                                    background: #FFFFFF;
+                                    border-width: 3px; border-color: Theme.primary;
+                                }
+                                TouchArea {
+                                    moved => {
+                                        root.crop-br-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                        root.crop-br-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
+                                    }
+                                }
+                            }
+
+                            // Draggable Bottom-Left handle
+                            Rectangle {
+                                x: root.crop-bl-x * crop-box.width - 24px;
+                                y: root.crop-bl-y * crop-box.height - 24px;
+                                width: 48px; height: 48px;
+                                background: transparent;
+                                Rectangle {
+                                    x: 13px; y: 13px;
+                                    width: 22px; height: 22px; border-radius: 11px;
+                                    background: #FFFFFF;
+                                    border-width: 3px; border-color: Theme.primary;
+                                }
+                                TouchArea {
+                                    moved => {
+                                        root.crop-bl-x = clamp((parent.x + self.mouse-x) / max(crop-box.width, 1px), 0.0, 1.0);
+                                        root.crop-bl-y = clamp((parent.y + self.mouse-y) / max(crop-box.height, 1px), 0.0, 1.0);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Subtle mode badge top-left
+                        if root.has-preview: Rectangle {
+                            x: 10px;
+                            y: 10px;
+                            height: 26px;
+                            border-radius: 13px;
+                            background: #000000.with-alpha(0.55);
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: root.editor-tab == 0 ? "Drag corners to crop" : root.current-page-label;
+                                    color: #FFFFFF;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Active Subfolder Menu Drawer (compact, right above tool icon rail)
+                Rectangle {
+                    background: Theme.card;
+
+                    Rectangle {
+                        y: 0px;
+                        height: 1px;
+                        width: 100%;
+                        background: Theme.outline.with-alpha(0.3);
                     }
 
-                    M3Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            Text { text: "Filter"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3Chip { label: "Original"; horizontal-stretch: 1; active: root.selected-filter == 0; clicked => { root.select-filter(0); } }
-                                M3Chip { label: "Auto"; horizontal-stretch: 1; active: root.selected-filter == 1; clicked => { root.select-filter(1); } }
-                                M3Chip { label: "Gray"; horizontal-stretch: 1; active: root.selected-filter == 2; clicked => { root.select-filter(2); } }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3Chip { label: "B&W"; horizontal-stretch: 1; active: root.selected-filter == 3; clicked => { root.select-filter(3); } }
-                                M3Chip { label: "Whiteboard"; horizontal-stretch: 1; active: root.selected-filter == 4; clicked => { root.select-filter(4); } }
+                    // SUBFOLDER 0: CROP & PERSPECTIVE
+                    if root.editor-tab == 0: VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            M3OutlinedButton { text: "Auto"; icon: "auto"; horizontal-stretch: 1; clicked => { root.auto-detect-crop-clicked(); } }
+                            M3OutlinedButton { text: "Undo"; icon: "undo"; horizontal-stretch: 1; clicked => { root.undo-crop-clicked(); } }
+                            M3OutlinedButton { text: "Redo"; icon: "redo"; horizontal-stretch: 1; clicked => { root.redo-crop-clicked(); } }
+                            M3OutlinedButton { text: "Reset"; icon: "reset"; horizontal-stretch: 1; clicked => { root.reset-crop-clicked(); } }
+                        }
+                        M3FilledButton {
+                            text: "Apply Perspective Crop";
+                            icon: "check";
+                            height: 40px;
+                            clicked => {
+                                root.apply-crop-clicked(
+                                    root.crop-tl-x, root.crop-tl-y,
+                                    root.crop-tr-x, root.crop-tr-y,
+                                    root.crop-br-x, root.crop-br-y,
+                                    root.crop-bl-x, root.crop-bl-y
+                                );
+                                root.editor-tab = 1;
                             }
                         }
                     }
 
-                    M3Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            Text { text: "Quality"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3Chip { label: "Low"; horizontal-stretch: 1; active: root.selected-quality == 0; clicked => { root.select-quality(0); } }
-                                M3Chip { label: "Medium"; horizontal-stretch: 1; active: root.selected-quality == 1; clicked => { root.select-quality(1); } }
-                                M3Chip { label: "High"; horizontal-stretch: 1; active: root.selected-quality == 2; clicked => { root.select-quality(2); } }
+                    // SUBFOLDER 1: FILTERS
+                    if root.editor-tab == 1: VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-filter == 0; clicked => { root.select-filter(0); } }
+                            M3Chip { label: "Auto"; horizontal-stretch: 1; active: root.selected-filter == 1; clicked => { root.select-filter(1); } }
+                            M3Chip { label: "Gray"; horizontal-stretch: 1; active: root.selected-filter == 2; clicked => { root.select-filter(2); } }
+                            M3Chip { label: "B&W"; horizontal-stretch: 1; active: root.selected-filter == 3; clicked => { root.select-filter(3); } }
+                            M3Chip { label: "Board"; horizontal-stretch: 1; active: root.selected-filter == 4; clicked => { root.select-filter(4); } }
+                        }
+                    }
+
+                    // SUBFOLDER 2: MANUAL ADJUSTMENTS
+                    if root.editor-tab == 2: VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+                        M3Slider {
+                            label: "Bright";
+                            minimum: -1.0; maximum: 1.0;
+                            value <=> root.brightness;
+                            value-text: round(root.brightness * 100) + "%";
+                            released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
+                        }
+                        M3Slider {
+                            label: "Contrast";
+                            minimum: 0.5; maximum: 2.0;
+                            value <=> root.contrast;
+                            value-text: round(root.contrast * 100) + "%";
+                            released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
+                        }
+                        M3Slider {
+                            label: "Sharp";
+                            minimum: 0.0; maximum: 1.0;
+                            value <=> root.sharpness;
+                            value-text: round(root.sharpness * 100) + "%";
+                            released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
+                        }
+                        M3Slider {
+                            label: "Thresh";
+                            minimum: 0.0; maximum: 1.0;
+                            value <=> root.threshold;
+                            value-text: round(root.threshold * 100) + "%";
+                            released(v) => { root.adjustments-changed(root.brightness, root.contrast, root.sharpness, root.threshold); }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            padding-top: 2px;
+                            M3OutlinedButton {
+                                text: "Reset Adjustments";
+                                icon: "reset";
+                                height: 34px;
+                                clicked => { root.reset-adjustments-clicked(); }
                             }
                         }
                     }
 
-                    M3Card {
-                        VerticalLayout {
-                            padding: 14px;
+                    // SUBFOLDER 3: ROTATE & STRAIGHTEN
+                    if root.editor-tab == 3: VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            M3OutlinedButton { text: "90°"; icon: "rotate"; horizontal-stretch: 1; clicked => { root.rotate-90-clicked(); } }
+                            M3OutlinedButton { text: "Auto Align"; icon: "auto"; horizontal-stretch: 1; clicked => { root.auto-deskew-clicked(); } }
+                            M3OutlinedButton { text: "Reset"; icon: "reset"; horizontal-stretch: 1; clicked => { root.reset-rotation-clicked(); } }
+                        }
+                        HorizontalLayout {
                             spacing: 8px;
-                            Text { text: "Crop & Straighten"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3OutlinedButton { text: "Rotate 90°"; icon: "rotate"; horizontal-stretch: 1; clicked => { root.rotate-90-clicked(); } }
-                                M3OutlinedButton { text: "Auto Align"; horizontal-stretch: 1; clicked => { root.auto-deskew-clicked(); } }
-                                M3OutlinedButton { text: "Reset Crop"; horizontal-stretch: 1; clicked => { root.reset-crop-clicked(); } }
+                            alignment: space-between;
+                            M3OutlinedButton { text: "-1°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(-1.0); } }
+                            M3OutlinedButton { text: "-0.2°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(-0.2); } }
+                            Text {
+                                text: (round(root.fine-rotation * 10) / 10) + "°";
+                                color: Theme.on-surface;
+                                font-size: 13px;
+                                font-weight: 700;
+                                min-width: 48px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3OutlinedButton { text: "Undo"; horizontal-stretch: 1; clicked => { root.undo-crop-clicked(); } }
-                                M3OutlinedButton { text: "Redo"; horizontal-stretch: 1; clicked => { root.redo-crop-clicked(); } }
-                                M3OutlinedButton { text: "Reset Rot"; horizontal-stretch: 1; clicked => { root.reset-rotation-clicked(); } }
-                            }
+                            M3OutlinedButton { text: "+0.2°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(0.2); } }
+                            M3OutlinedButton { text: "+1°"; horizontal-stretch: 1; height: 36px; clicked => { root.fine-rotate-step(1.0); } }
                         }
                     }
 
-                    M3Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            Text { text: "Paper Size"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-paper == 0; clicked => { root.select-paper(0); } }
-                                M3Chip { label: "A3"; horizontal-stretch: 1; active: root.selected-paper == 1; clicked => { root.select-paper(1); } }
-                                M3Chip { label: "A4"; horizontal-stretch: 1; active: root.selected-paper == 2; clicked => { root.select-paper(2); } }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3Chip { label: "A5"; horizontal-stretch: 1; active: root.selected-paper == 3; clicked => { root.select-paper(3); } }
-                                M3Chip { label: "Letter"; horizontal-stretch: 1; active: root.selected-paper == 4; clicked => { root.select-paper(4); } }
-                                M3Chip { label: "Legal"; horizontal-stretch: 1; active: root.selected-paper == 5; clicked => { root.select-paper(5); } }
-                            }
-                            Text { text: "Orientation"; color: Theme.on-surface; font-size: 14px; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                M3Chip { label: "Portrait"; horizontal-stretch: 1; active: root.selected-orientation == 0; clicked => { root.select-orientation(0); } }
-                                M3Chip { label: "Landscape"; horizontal-stretch: 1; active: root.selected-orientation == 1; clicked => { root.select-orientation(1); } }
-                                M3Chip { label: "Auto"; horizontal-stretch: 1; active: root.selected-orientation == 2; clicked => { root.select-orientation(2); } }
-                            }
+                    // SUBFOLDER 4: PAPER, QUALITY & LAYOUT
+                    if root.editor-tab == 4: VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            M3Chip { label: "Low"; horizontal-stretch: 1; active: root.selected-quality == 0; clicked => { root.select-quality(0); } }
+                            M3Chip { label: "Med"; horizontal-stretch: 1; active: root.selected-quality == 1; clicked => { root.select-quality(1); } }
+                            M3Chip { label: "High"; horizontal-stretch: 1; active: root.selected-quality == 2; clicked => { root.select-quality(2); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 5px;
+                            M3Chip { label: "Orig"; horizontal-stretch: 1; active: root.selected-paper == 0; clicked => { root.select-paper(0); } }
+                            M3Chip { label: "A3"; horizontal-stretch: 1; active: root.selected-paper == 1; clicked => { root.select-paper(1); } }
+                            M3Chip { label: "A4"; horizontal-stretch: 1; active: root.selected-paper == 2; clicked => { root.select-paper(2); } }
+                            M3Chip { label: "A5"; horizontal-stretch: 1; active: root.selected-paper == 3; clicked => { root.select-paper(3); } }
+                            M3Chip { label: "Letter"; horizontal-stretch: 1; active: root.selected-paper == 4; clicked => { root.select-paper(4); } }
+                            M3Chip { label: "Legal"; horizontal-stretch: 1; active: root.selected-paper == 5; clicked => { root.select-paper(5); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            M3Chip { label: "Portrait"; horizontal-stretch: 1; active: root.selected-orientation == 0; clicked => { root.select-orientation(0); } }
+                            M3Chip { label: "Landscape"; horizontal-stretch: 1; active: root.selected-orientation == 1; clicked => { root.select-orientation(1); } }
+                            M3Chip { label: "Auto"; horizontal-stretch: 1; active: root.selected-orientation == 2; clicked => { root.select-orientation(2); } }
+                        }
+                        M3FilledButton {
+                            text: "Apply Layout to All Pages";
+                            icon: "check";
+                            height: 40px;
+                            clicked => { root.apply-layout-all-clicked(); }
                         }
                     }
+                }
 
-                    M3FilledButton {
-                        text: "Apply Layout to All Pages";
-                        icon: "check";
-                        clicked => { root.apply-layout-all-clicked(); }
+                // Edit Page Tool Icon Rail (each icon above label, subfolder switcher)
+                Rectangle {
+                    height: 62px;
+                    background: Theme.surface;
+                    Rectangle {
+                        y: 0px;
+                        height: 1px;
+                        width: 100%;
+                        background: Theme.outline.with-alpha(0.25);
+                    }
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 4px;
+                        M3ToolTab {
+                            label: "Crop";
+                            icon: "crop";
+                            active: root.editor-tab == 0;
+                            clicked => { root.editor-tab = 0; }
+                        }
+                        M3ToolTab {
+                            label: "Filter";
+                            icon: "filter";
+                            active: root.editor-tab == 1;
+                            clicked => {
+                                if (root.editor-tab == 0) {
+                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
+                                }
+                                root.editor-tab = 1;
+                            }
+                        }
+                        M3ToolTab {
+                            label: "Adjust";
+                            icon: "tune";
+                            active: root.editor-tab == 2;
+                            clicked => {
+                                if (root.editor-tab == 0) {
+                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
+                                }
+                                root.editor-tab = 2;
+                            }
+                        }
+                        M3ToolTab {
+                            label: "Rotate";
+                            icon: "rotate";
+                            active: root.editor-tab == 3;
+                            clicked => {
+                                if (root.editor-tab == 0) {
+                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
+                                }
+                                root.editor-tab = 3;
+                            }
+                        }
+                        M3ToolTab {
+                            label: "Layout";
+                            icon: "pages";
+                            active: root.editor-tab == 4;
+                            clicked => {
+                                if (root.editor-tab == 0) {
+                                    root.apply-crop-clicked(root.crop-tl-x, root.crop-tl-y, root.crop-tr-x, root.crop-tr-y, root.crop-br-x, root.crop-br-y, root.crop-bl-x, root.crop-bl-y);
+                                }
+                                root.editor-tab = 4;
+                            }
+                        }
                     }
                 }
             }
@@ -994,7 +1311,7 @@ export component MainWindow inherits Window {
                             padding: 16px;
                             spacing: 4px;
                             Text { text: "About ASAP-PDF"; color: Theme.on-surface; font-weight: 700; font-size: 15px; }
-                            Text { text: "Version 0.1.2 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
+                            Text { text: "Version 0.1.3 • Offline-first Rust Scanner"; color: Theme.secondary-text; font-size: 13px; }
                             Text { text: "MIT License • Slint, image, imageproc, lopdf, serde"; color: Theme.secondary-text; font-size: 11px; wrap: word-wrap; }
                         }
                     }
