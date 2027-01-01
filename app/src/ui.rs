@@ -226,6 +226,10 @@ pub fn bind_ui_callbacks(
     ui: &MainWindow,
     state: Rc<RefCell<AppController>>,
     on_request_camera: impl Fn() + 'static,
+    on_start_preview: impl Fn() + 'static,
+    on_stop_preview: impl Fn() + 'static,
+    on_switch_camera: impl Fn() + 'static,
+    on_set_torch: impl Fn(bool) + 'static,
     on_capture_photo: impl Fn() + 'static,
     on_pick_gallery: impl Fn() + 'static,
     on_open_pdf: impl Fn(&str) + 'static,
@@ -253,6 +257,17 @@ pub fn bind_ui_callbacks(
         ui.set_camera_status(s.camera.status_label().into());
     }
 
+    // Camera preview start/stop when navigating to/from Scan screen
+    {
+        ui.on_set_camera_active(move |active| {
+            if active {
+                on_start_preview();
+            } else {
+                on_stop_preview();
+            }
+        });
+    }
+
     // New Scan / Camera
     {
         let state = Rc::clone(&state);
@@ -278,6 +293,7 @@ pub fn bind_ui_callbacks(
         let weak = ui.as_weak();
         ui.on_toggle_flash_clicked(move || {
             let flash = state.borrow_mut().camera.toggle_flash();
+            on_set_torch(flash);
             if let Some(ui) = weak.upgrade() {
                 ui.set_flash_on(flash);
             }
@@ -288,6 +304,7 @@ pub fn bind_ui_callbacks(
         let weak = ui.as_weak();
         ui.on_switch_camera_clicked(move || {
             let facing = state.borrow_mut().camera.switch_camera();
+            on_switch_camera();
             if let Some(ui) = weak.upgrade() {
                 ui.set_using_front_camera(facing == crate::camera::CameraFacing::Front);
                 ui.set_flash_on(state.borrow().camera.flash_on());
